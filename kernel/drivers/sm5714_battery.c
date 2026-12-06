@@ -1115,6 +1115,24 @@ static void sm5714_poll_work(struct work_struct *work)
 			status = sm5714_get_status(sm);
 	}
 
+	/*
+	 * The owner reports sudden power-offs at around 30 % and below.  Each
+	 * step down there leaves the loaded voltage, the current and the
+	 * gauge's OCV in the journal, so the next one shows whether the cell
+	 * sagged under load or the gauge overstated the charge.
+	 */
+	if (status == POWER_SUPPLY_STATUS_DISCHARGING && capacity <= 35 &&
+	    capacity >= 0 && capacity < sm->last_capacity) {
+		int uv, ocv, ua;
+
+		if (!sm5714_get_voltage(sm, SM5714_FG_SRAM_VBAT, &uv) &&
+		    !sm5714_get_ocv(sm, &ocv) &&
+		    !sm5714_get_current(sm, SM5714_FG_SRAM_CURRENT, &ua))
+			dev_info(sm->dev,
+				 "battery %d %%: %d mV while drawing %d mA, OCV %d mV\n",
+				 capacity, uv / 1000, -ua / 1000, ocv / 1000);
+	}
+
 	if (status >= 0 &&
 	    (status != sm->last_status || capacity != sm->last_capacity)) {
 		sm->last_status = status;

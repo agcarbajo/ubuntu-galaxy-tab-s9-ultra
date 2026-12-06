@@ -14,10 +14,10 @@ case "$suite" in
     resolute)
         source_version=50.0-1ubuntu1
         patch_name=ambient-target-hysteresis.patch
-        message='Apply ambient target hysteresis while preserving smoothing and resets.' ;;
+        message='Ambient brightness like Android: hysteresis, debounce, anchoring and ramps.' ;;
     *) echo "Unsupported GNOME suite: $suite" >&2; exit 1 ;;
 esac
-version=$source_version+gts9u1
+version=$source_version+gts9u2
 test -x "$buildroot/usr/bin/apt-get"
 mkdir -p "$out"
 cat > "$buildroot/etc/apt/sources.list.d/gts9u-gnome-source.list" <<EOF

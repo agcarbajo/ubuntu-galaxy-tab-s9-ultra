@@ -1,5 +1,5 @@
---- a/plugins/power/gsd-power-manager.c
-+++ b/plugins/power/gsd-power-manager.c
+--- a/plugins/power/gsd-power-manager.c	2026-12-06 04:30:19.172410100 +0100
++++ b/plugins/power/gsd-power-manager.c	2026-12-06 04:32:29.925458000 +0100
 @@ -23,6 +23,7 @@
  #include "config.h"
  
@@ -8,47 +8,348 @@
  #include <string.h>
  #include <glib/gi18n.h>
  #include <libupower-glib/upower.h>
-@@ -178,6 +179,7 @@
+@@ -82,22 +83,26 @@
+ /* And the time before we stop the warning sound */
+ #define GSD_STOP_SOUND_DELAY GSD_ACTION_DELAY - 2
+ 
+-/* The bandwidth of the low-pass filter used to smooth ambient light readings,
+- * measured in Hz.  Smaller numbers result in smoother backlight changes.
+- * Larger numbers are more responsive to abrupt changes in ambient light. */
+-#define GSD_AMBIENT_BANDWIDTH_HZ       0.1f
+-
+-/* Convert bandwidth to time constant.  Units of constant are microseconds. */
+-#define GSD_AMBIENT_TIME_CONSTANT       (G_USEC_PER_SEC * 1.0f / (2.0f * G_PI * GSD_AMBIENT_BANDWIDTH_HZ))
+-
+-/* How often to send target brightness updates to the shell.
+- * This is currently 10 times a second; but the shell should handle animating
+- * for us in the future so we can drop this value to ~1 time per second. */
+-#define GSD_AMBIENT_SEND_UPDATE_INTERVAL (G_USEC_PER_SEC * 0.1f)
+-
+-/* Normalize against this factor of the current absolute reading.
+- * The value has been chosen arbitrarily but seems to work in practice. */
+-#define GSD_AMBIENT_NORMALIZE_CONSTANT (1.5f)
++/* Automatic brightness, modelled on Android's AutomaticBrightnessController.
++ * Lux is filtered in log10 space by a fast and a slow time-weighted average
++ * (Android's short and long ambient horizons). The accepted ("stable")
++ * ambient level only moves when both averages leave a hysteresis band around
++ * it and the fast one has stayed outside for a debounce time; the target
++ * then ramps to the new level instead of stepping. */
++#define GSD_AMBIENT_TICK_MS                250   /* filter clock while settled */
++#define GSD_AMBIENT_RAMP_TICK_MS           50    /* while ramping */
++#define GSD_AMBIENT_FAST_TAU_S             1.0   /* ~2 s horizon */
++#define GSD_AMBIENT_SLOW_TAU_S             5.0   /* ~10 s horizon */
++#define GSD_AMBIENT_BRIGHTEN_RATIO         1.20  /* +20 % lux */
++#define GSD_AMBIENT_DARKEN_RATIO           0.75  /* -25 % lux */
++#define GSD_AMBIENT_MIN_DELTA_LUX          5.0   /* low-light quantisation, panel self-light */
++#define GSD_AMBIENT_BRIGHTEN_DEBOUNCE_US   (2 * G_USEC_PER_SEC)
++#define GSD_AMBIENT_DARKEN_DEBOUNCE_US     (4 * G_USEC_PER_SEC)
++#define GSD_AMBIENT_GAIN_PER_DECADE        0.30  /* target change per 10x lux */
++#define GSD_AMBIENT_RAMP_UP_PER_S          0.30  /* fraction of full scale */
++#define GSD_AMBIENT_RAMP_DOWN_PER_S        0.15
++#define GSD_AMBIENT_LUX_FLOOR              1.0
++
+ 
+ static const gchar introspection_xml[] =
+ "<node>"
+@@ -178,6 +183,19 @@
          gdouble                  ambient_norm_value;
          gint64                   ambient_update_last_time;
          gint64                   ambient_set_last_time;
-+        gdouble                  ambient_target_last;
++        gdouble                  ambient_lux_last;
++        gdouble                  ambient_fast;        /* log10 lux */
++        gdouble                  ambient_slow;        /* log10 lux */
++        gdouble                  ambient_stable_lux;  /* accepted ambient level */
++        gdouble                  ambient_ref_lux;     /* lux that maps to target 0.5 */
++        gdouble                  ambient_target_goal;
++        gdouble                  ambient_target_sent;
++        gint64                   ambient_tick_last_time;
++        gint64                   ambient_brighten_since;
++        gint64                   ambient_darken_since;
++        gboolean                 ambient_have_sample;
++        guint                    ambient_tick_id;
++        guint                    ambient_tick_interval;
  
          /* Power Profiles */
          GDBusProxy              *power_profiles_proxy;
-@@ -1383,6 +1385,8 @@
-                            active ? light_claimed_cb : light_released_cb,
-                            manager);
+@@ -241,6 +259,7 @@
+ static void      idle_triggered_idle_cb (GnomeIdleMonitor *monitor, guint watch_id, gpointer user_data);
+ static void      idle_became_active_cb (GnomeIdleMonitor *monitor, guint watch_id, gpointer user_data);
+ static void      iio_proxy_changed (GsdPowerManager *manager);
++static void      ambient_stop (GsdPowerManager *manager);
+ static void      iio_proxy_changed_cb (GDBusProxy *proxy, GVariant *changed_properties, GStrv invalidated_properties, gpointer user_data);
  
-+        /* A reclaimed sensor must deliver its first target again. */
-+        manager->ambient_set_last_time = 0;
-         manager->light_claimed = !!active;
+ static void      initable_iface_init (GInitableIface *initable_iface);
+@@ -1274,10 +1293,8 @@
+         result = g_dbus_proxy_call_finish (G_DBUS_PROXY (source_object),
+                                            res,
+                                            &error);
+-        if (result) {
+-                manager->ambient_norm_required = TRUE;
++        if (result)
+                 return;
+-        }
+ 
+         g_warning ("couldn't change dimming: %s", error->message);
+ }
+@@ -1360,6 +1377,8 @@
+         if (manager->light_claimed == !!active)
+                 return;
+ 
++        ambient_stop (manager);
++
+         /* FIXME:
+          * Remove when iio-sensor-proxy sends events only to clients instead
+          * of all listeners:
+@@ -2941,15 +2960,170 @@
+         }
  }
  
-@@ -2978,6 +2982,7 @@
-                         manager->ambient_accumulator = 100.f / GSD_AMBIENT_NORMALIZE_CONSTANT;
++static double
++ambient_target_for_lux (GsdPowerManager *manager,
++                        double           lux)
++{
++        double target;
++
++        target = 0.5 + GSD_AMBIENT_GAIN_PER_DECADE *
++                 log10 (MAX (lux, GSD_AMBIENT_LUX_FLOOR) / manager->ambient_ref_lux);
++        return CLAMP (target, 0.0, 1.0);
++}
++
++static void
++ambient_send (GsdPowerManager *manager,
++              double           target)
++{
++        if (manager->ambient_target_sent >= 0.0 &&
++            fabs (target - manager->ambient_target_sent) < 1e-4)
++                return;
++        manager->ambient_target_sent = target;
++        g_debug ("Ambient target %.4f (stable %.1f lux, reference %.1f lux)",
++                 target, manager->ambient_stable_lux, manager->ambient_ref_lux);
++        shell_brightness_set_auto_target (manager, target);
++}
++
++static void
++ambient_stop (GsdPowerManager *manager)
++{
++        g_clear_handle_id (&manager->ambient_tick_id, g_source_remove);
++        manager->ambient_tick_interval = 0;
++        manager->ambient_have_sample = FALSE;
++        manager->ambient_target_sent = -1.0;
++}
++
++static gboolean ambient_tick_cb (gpointer user_data);
++
++static guint
++ambient_wanted_interval (GsdPowerManager *manager)
++{
++        return fabs (manager->ambient_target_goal - manager->ambient_target_sent) >= 1e-4 ?
++               GSD_AMBIENT_RAMP_TICK_MS : GSD_AMBIENT_TICK_MS;
++}
++
++static void
++ambient_schedule (GsdPowerManager *manager)
++{
++        guint interval = ambient_wanted_interval (manager);
++
++        if (manager->ambient_tick_id != 0 && manager->ambient_tick_interval == interval)
++                return;
++        g_clear_handle_id (&manager->ambient_tick_id, g_source_remove);
++        manager->ambient_tick_interval = interval;
++        manager->ambient_tick_id = g_timeout_add (interval, ambient_tick_cb, manager);
++        g_source_set_name_by_id (manager->ambient_tick_id, "[gnome-settings-daemon] ambient_tick_cb");
++}
++
++static void
++ambient_update (GsdPowerManager *manager,
++                gint64           now)
++{
++        double x, dt, s, up, down_lux, step, delta;
++
++        x = log10 (MAX (manager->ambient_lux_last, GSD_AMBIENT_LUX_FLOOR));
++
++        if (!manager->ambient_have_sample) {
++                /* First sample after a (re)claim: the screen has just come on,
++                 * so go straight to the level for this light, without a ramp. */
++                manager->ambient_have_sample = TRUE;
++                manager->ambient_fast = manager->ambient_slow = x;
++                manager->ambient_stable_lux = pow (10.0, x);
++                manager->ambient_brighten_since = manager->ambient_darken_since = 0;
++                manager->ambient_tick_last_time = now;
++                if (manager->ambient_ref_lux <= 0.0)
++                        manager->ambient_norm_required = TRUE;
++                if (!manager->ambient_norm_required) {
++                        manager->ambient_target_goal =
++                                ambient_target_for_lux (manager, manager->ambient_stable_lux);
++                        ambient_send (manager, manager->ambient_target_goal);
++                        return;
++                }
++        }
++
++        if (manager->ambient_norm_required) {
++                /* Session start or a slider move: what is on screen now is what
++                 * the user wants for this light, so anchor it at 0.5, the
++                 * Shell's neutral auto target (output == slider value). */
++                g_debug ("Normalizing light level at %.1f lux", manager->ambient_stable_lux);
++                manager->ambient_ref_lux = manager->ambient_stable_lux;
++                manager->ambient_norm_required = FALSE;
++                manager->ambient_target_goal = 0.5;
++                ambient_send (manager, 0.5);
++        }
++
++        dt = (now - manager->ambient_tick_last_time) / (double) G_USEC_PER_SEC;
++        manager->ambient_tick_last_time = now;
++        if (dt <= 0.0)
++                return;
++        manager->ambient_fast += (1.0 - exp (-dt / GSD_AMBIENT_FAST_TAU_S)) * (x - manager->ambient_fast);
++        manager->ambient_slow += (1.0 - exp (-dt / GSD_AMBIENT_SLOW_TAU_S)) * (x - manager->ambient_slow);
++
++        s = manager->ambient_stable_lux;
++        up = log10 (MAX (s * GSD_AMBIENT_BRIGHTEN_RATIO, s + GSD_AMBIENT_MIN_DELTA_LUX));
++        down_lux = MAX (MIN (s * GSD_AMBIENT_DARKEN_RATIO, s - GSD_AMBIENT_MIN_DELTA_LUX),
++                        GSD_AMBIENT_LUX_FLOOR);
++
++        if (manager->ambient_fast >= up) {
++                if (manager->ambient_brighten_since == 0)
++                        manager->ambient_brighten_since = now;
++        } else {
++                manager->ambient_brighten_since = 0;
++        }
++        if (s > GSD_AMBIENT_LUX_FLOOR && manager->ambient_fast <= log10 (down_lux)) {
++                if (manager->ambient_darken_since == 0)
++                        manager->ambient_darken_since = now;
++        } else {
++                manager->ambient_darken_since = 0;
++        }
++
++        if ((manager->ambient_brighten_since != 0 && manager->ambient_slow >= up &&
++             now - manager->ambient_brighten_since >= GSD_AMBIENT_BRIGHTEN_DEBOUNCE_US) ||
++            (manager->ambient_darken_since != 0 && manager->ambient_slow <= log10 (down_lux) &&
++             now - manager->ambient_darken_since >= GSD_AMBIENT_DARKEN_DEBOUNCE_US)) {
++                manager->ambient_stable_lux = pow (10.0, manager->ambient_fast);
++                manager->ambient_brighten_since = manager->ambient_darken_since = 0;
++                manager->ambient_target_goal =
++                        ambient_target_for_lux (manager, manager->ambient_stable_lux);
++        }
++
++        /* Ramp towards the goal: the Shell writes whatever it is given at once. */
++        delta = manager->ambient_target_goal - manager->ambient_target_sent;
++        if (manager->ambient_target_sent >= 0.0 && fabs (delta) >= 1e-4) {
++                step = (delta > 0 ? GSD_AMBIENT_RAMP_UP_PER_S : GSD_AMBIENT_RAMP_DOWN_PER_S) * dt;
++                ambient_send (manager, fabs (delta) <= step ? manager->ambient_target_goal :
++                                       manager->ambient_target_sent + (delta > 0 ? step : -step));
++        }
++}
++
++static gboolean
++ambient_tick_cb (gpointer user_data)
++{
++        GsdPowerManager *manager = user_data;
++
++        if (!manager->light_claimed || manager->iio_proxy == NULL ||
++            !shell_brightness_has_control (manager) ||
++            !g_settings_get_boolean (manager->settings, "ambient-enabled")) {
++                manager->ambient_tick_id = 0;   /* this source ends on return */
++                ambient_stop (manager);
++                return G_SOURCE_REMOVE;
++        }
++
++        ambient_update (manager, g_get_monotonic_time ());
++
++        if (ambient_wanted_interval (manager) == manager->ambient_tick_interval)
++                return G_SOURCE_CONTINUE;
++        /* Switch between the settled and the ramping clock. */
++        manager->ambient_tick_id = 0;
++        ambient_schedule (manager);
++        return G_SOURCE_REMOVE;
++}
++
+ static void
+ iio_proxy_changed (GsdPowerManager *manager)
+ {
+         g_autoptr (GVariant) val_has = NULL;
+         g_autoptr (GVariant) val_als = NULL;
+-        gdouble ambient_last_absolute;
+-        gdouble brightness;
+-        gdouble alpha;
+-        gint64 current_time;
  
-                 manager->ambient_norm_required = FALSE;
-+                manager->ambient_set_last_time = 0;
-         }
+         /* no display hardware */
+         if (!shell_brightness_has_control (manager))
+@@ -2964,50 +3138,18 @@
+         if (val_has == NULL || !g_variant_get_boolean (val_has))
+                 return;
+         val_als = g_dbus_proxy_get_cached_property (manager->iio_proxy, "LightLevel");
+-        if (val_als == NULL || g_variant_get_double (val_als) <= 0.f)
+-                return;
+-        ambient_last_absolute = g_variant_get_double (val_als);
+-        g_debug ("Read absolute light level: %f", ambient_last_absolute);
+-
+-        /* the user has asked to renormalize */
+-        if (manager->ambient_norm_required) {
+-                g_debug ("Normalizing light level");
+-
+-                manager->ambient_norm_value = ambient_last_absolute * GSD_AMBIENT_NORMALIZE_CONSTANT;
+-                if (manager->ambient_accumulator <= 0.f)
+-                        manager->ambient_accumulator = 100.f / GSD_AMBIENT_NORMALIZE_CONSTANT;
+-
+-                manager->ambient_norm_required = FALSE;
+-        }
+-
+-        /* time-weighted constant for moving average */
+-        current_time = g_get_monotonic_time();
+-        if (manager->ambient_update_last_time)
+-                alpha = 1.0f / (1.0f + (GSD_AMBIENT_TIME_CONSTANT / (current_time - manager->ambient_update_last_time)));
+-        else
+-                alpha = 0.0f;
+-        manager->ambient_update_last_time = current_time;
+-
+-        /* calculate exponential weighted moving average */
+-        brightness = ambient_last_absolute * 100.f / manager->ambient_norm_value;
+-        brightness = MIN (brightness, 100.f);
+-        brightness = MAX (brightness, 0.f);
+-
+-        manager->ambient_accumulator = (alpha * brightness) +
+-                (1.0 - alpha) * manager->ambient_accumulator;
+-
+-        /* no valid readings yet */
+-        if (manager->ambient_accumulator < 0.f)
++        if (val_als == NULL)
+                 return;
  
-         /* time-weighted constant for moving average */
-@@ -3003,9 +3008,17 @@
-         g_debug ("Calculated new target brightness from ambient: %.1f%%",
-                  manager->ambient_accumulator);
- 
+-        g_debug ("Calculated new target brightness from ambient: %.1f%%",
+-                 manager->ambient_accumulator);
+-
 -        if (current_time - manager->ambient_set_last_time >= GSD_AMBIENT_SEND_UPDATE_INTERVAL) {
-+        /* Keep integrating every sample, but do not chase ambient sensor noise.
-+         * Compare against the last sent target so gradual real changes accumulate.
-+         * Normalization/reclaim invalidates that target; preserve the rate limit.
-+         */
-+        if (current_time - manager->ambient_set_last_time >= GSD_AMBIENT_SEND_UPDATE_INTERVAL &&
-+            (manager->ambient_set_last_time == 0 ||
-+             fabs (manager->ambient_accumulator - manager->ambient_target_last) >=
-+             MAX (1.0, manager->ambient_target_last * 0.05))) {
-                 shell_brightness_set_auto_target (manager,
-                                                   manager->ambient_accumulator / 100.0);
-+                manager->ambient_target_last = manager->ambient_accumulator;
-                 manager->ambient_set_last_time = current_time;
-         }
+-                shell_brightness_set_auto_target (manager,
+-                                                  manager->ambient_accumulator / 100.0);
+-                manager->ambient_set_last_time = current_time;
+-        }
++        /* 0 lux is a real reading in a dark room: keep it, floored in the filter. */
++        manager->ambient_lux_last = MAX (g_variant_get_double (val_als), 0.0);
++        g_debug ("Read absolute light level: %f", manager->ambient_lux_last);
++
++        /* The filter runs on its own clock: on-change sensors go quiet in
++         * steady light, and debounce times must still expire. */
++        if (!manager->ambient_have_sample)
++                ambient_update (manager, g_get_monotonic_time ());
++        ambient_schedule (manager);
  }
+ 
+ static void
+@@ -3044,6 +3186,7 @@
+                        gpointer user_data)
+ {
+         GsdPowerManager *manager = GSD_POWER_MANAGER (user_data);
++        ambient_stop (manager);
+         g_clear_object (&manager->iio_proxy);
+ }
+ 
+@@ -3142,6 +3285,8 @@
+         manager->ambient_norm_value = -1.f;
+         manager->ambient_update_last_time = 0;
+         manager->ambient_set_last_time = 0;
++        manager->ambient_ref_lux = -1.0;
++        manager->ambient_target_sent = -1.0;
+ 
+         /* Set up a delay inhibitor to be informed about suspend attempts */
+         g_signal_connect (manager->logind_proxy, "g-signal",
