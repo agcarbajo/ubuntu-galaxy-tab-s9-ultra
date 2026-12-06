@@ -9448,3 +9448,57 @@ is not part of the port. The backlight came up at 102/2047 after 93 at
 shutdown (auto-brightness on in the session): no longer the jump of about
 340 steps the greeter used to cause. The SM5714 and SM5440 probe as before;
 the charging paths were not exercised, as no charger was connected.
+
+## 2026-12-06, afternoon: GTK artefacts found, Gunyah re-checked, charging measured, idle refresh corrected
+
+**GTK artefacts.** The owner still saw the checkerboard in GNOME Settings on
+2.1.1. That window had `GSK_RENDERER=gl` although the session had `cairo`:
+the Shell launches `gnome-control-center power` through `PATH`, and a
+two-line wrapper from 27 September in `~/.local/bin/gnome-control-center`
+(`exec env GSK_RENDERER=gl /usr/bin/gnome-control-center "$@"`) set it. It
+was renamed to `.disabled-20261206`. Reproduced on purpose by opening
+Settings on Notifications with a given renderer, flipping
+`show-in-lock-screen` four times with gsettings and capturing the real screen
+through Mutter's ScreenCast API: `gl` showed the checkerboard both times,
+`cairo` was clean 4 of 4 and Vulkan 5 of 5. `GSK_DEBUG=renderer` confirms
+GskVulkanRenderer on Turnip, and it is GTK's own default when nothing is set.
+Device 2.99 therefore pins `GSK_RENDERER=vulkan` instead of cairo (GPU
+drawing, no CPU cost). Applied on the tablet by hand; the owner must log in
+again for the Shell-launched apps to pick it up.
+
+**Gunyah.** Issue #15's author runs VMs on a Lenovo Y700 Gen 5, an SM8850
+whose resource manager "accepts VMs without authentication". This tablet's
+`hyp` partition is byte-identical to the one audited in September
+(`dc03857f…`), so that audit stands: allocation rejects VMIDs above 63 and the
+unauthenticated init path rejects VMIDs below 64, the pvmfw route lacks its RM
+handler, and QTVM needs Qualcomm-signed images. The virtualisation hardware
+is there; this firmware does not let an owner-supplied guest use it.
+
+**Charging with the 100 W laptop charger.** Its source capabilities are fixed
+PDOs only (5, 9, 12, 15 V at 3 A, 20 V at 5 A), no PPS, so direct charging
+cannot engage (as on Android, where it shows no super-fast animation). TCPM
+requests 9 V 1660 mA, the sink capability: 15 W input, and the battery took
+1.89 A at 3.91 V (7.4 W net) at 48 %.
+
+**Idle refresh, corrected.** Samsung's data shows that Android's 60 and 30 Hz
+modes on this panel are "60HS"/"30HS": the drive itself drops to 60 Hz
+(register 60 = 10, B9 AA AA AA AA) with a per-brightness gamma offset (GLUT,
+548 levels × 192 bytes, 269 distinct rows, written to EB/EC then EB 02,
+B0 26 93, 93 20). What was implemented is "PHS", frame repetition at the
+120 Hz drive. Worse, the idle work was only armed by a frame kickoff, so the
+static-screen comparison of the morning never left 120 Hz: it compared
+nothing. Commits 428f9c3 and 6a0635b add `idle_drive=1` (HS drive, without the
+GLUT yet: experimental) and apply parameter changes at once. Installed on the
+tablet as an experimental kernel over 2.1.1 (`boot.img` `0ee9f4cf…`, its own
+modules; 2.1.1's boot and module tree saved in
+`/var/backups/gts9u-before-vrr-exp` with `rollback.sh`). It boots, and with
+the screen still no mode produces display interrupts. The first power run was
+invalid: the charger held the battery at its 2.8 A limit, then the greeter
+blanked the screen. A valid run needs the tablet unplugged, the screen on and
+untouched.
+
+GNOME 50 has stable VRR, offered in Settings when the connector reports
+`vrr_capable`; mainline msm does not implement it for DSI (Qualcomm's
+downstream driver calls it QSYNC). On a command-mode panel the SoC already
+sends frames only when something changes, so the saving to look for is the
+panel's own drive rate, which is what the HS mode lowers.
