@@ -9520,3 +9520,32 @@ session next to `GSK_RENDERER=vulkan`; Settings' Search page was clean with
 it on screen. The same fault is reported for the Tab S9 Fedora port
 (troikoss/gts9wifi-fedora#6). Root cause in Mesa or the kernel's A7xx setup
 is still open.
+
+## 2026-12-06, night: panel refresh policy and GNOME variable refresh rate
+
+- GNOME 50 offers a variable refresh rate when the connector has
+  `vrr_capable` and the CRTC `VRR_ENABLED`; Mutter only enables it for a
+  fullscreen surface (`meta_compositor_view_native` → `allow_vrr`). New
+  `kernel/patches/msm-dpu-vrr-hint.patch`: the DSI connector reports
+  `vrr_capable` when the panel asks for it, the DPU passes `VRR_ENABLED` to
+  the panel at each DSI kickoff (DisplayPort kickoffs no longer count as
+  panel activity) and exports `dpu_wait_for_te()`. After boot Mutter lists
+  `2960x1848@120.000+vrr` (refresh-rate-mode variable) next to each mode.
+- `panel-samsung-ana38407.c`: all of Samsung's VRR_SETTING modes (120HS,
+  60HS, 30HS, 60/30/24/10PHS), the GLUT_OFFSET_60HS gamma offset per
+  brightness level (generated into `panel-samsung-ana38407-glut.h` by
+  `scripts/gen-ana38407-glut.py`, 174 distinct rows for levels 0-255), input
+  boost (touch, pen, keys, pointer), content-cadence following and a
+  `force_mode` / `current_mode` pair for measurements.
+- Power, whole tablet unplugged, still screen at WRDISBV 311, 3 × 40 s per
+  mode: 120HS 957-978 mA, 60HS 772-789, 30HS 785-809, PHS modes 945-975.
+  Only the lower drive saves (~180 mA, −19 %); 30 Hz saves no more than 60.
+  Defaults: idle at 60HS after 1 s, follow steady 30/60 fps content.
+- The owner saw a faint blink at 120 ↔ 60 Hz drive changes (steady
+  brightness equal, so the gamma offset is right). Changes are now sent
+  right after a TE at HS speed (`te_sync`), verified by ~2 TE interrupts per
+  switch with it and none without; the visual check is pending. The idle
+  drop no longer stops at an intermediate 60 Hz step.
+- Installed as an experimental boot image over 2.1.1 (boot sha256
+  `1be3f232…`, modules `75cb5bdf…`); rollback
+  `/var/backups/gts9u-before-vrr-exp/rollback.sh`.
