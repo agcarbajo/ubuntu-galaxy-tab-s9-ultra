@@ -9502,3 +9502,21 @@ GNOME 50 has stable VRR, offered in Settings when the connector reports
 downstream driver calls it QSYNC). On a command-mode panel the SoC already
 sends frames only when something changes, so the saving to look for is the
 panel's own drive rate, which is what the HS mode lowers.
+
+## 2026-12-06, evening: GTK holes are a Turnip/freedreno barrier fault
+
+Vulkan did not cure the GTK artefacts after all: GNOME Settings' Search page
+still showed black squares in a switch and in an icon with
+`GSK_RENDERER=vulkan`. A test that renders a window of avatars and switch
+rows 60 times with the window's GPU renderer and compares each frame with
+cairo found 16 px holes in every frame with Vulkan and with GL, with
+`TU_DEBUG=sysmem`, with every `GSK_GPU_DISABLE` value, and with the GPU
+pinned at 220 or 719 MHz. Reading the texture 100 ms later changed nothing.
+`TU_DEBUG=syncdraw` (a wait for idle at every barrier) and `flushall` gave
+0/60 at an unchanged 63 ms per frame; for GL only `FD_MESA_DEBUG=flush`
+does. The Samsung `a740_sqe.fw` and `gmu_gen70200.bin` are byte-identical to
+linux-firmware's. The device package now sets `TU_DEBUG=syncdraw` for the
+session next to `GSK_RENDERER=vulkan`; Settings' Search page was clean with
+it on screen. The same fault is reported for the Tab S9 Fedora port
+(troikoss/gts9wifi-fedora#6). Root cause in Mesa or the kernel's A7xx setup
+is still open.
