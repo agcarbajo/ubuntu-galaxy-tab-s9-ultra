@@ -342,6 +342,26 @@ firmware, change system VM roles, or copy its memory-pressure workarounds into
 release defaults on the strength of that report. None of these reports
 demonstrates macOS ARM or a macOS accelerated graphics driver.
 
+### DroidVM and the Y700 Gen 5 report (2026-12-06)
+
+Issue #15's author runs crosvm guests on a Lenovo Y700 Gen 5, which is an
+SM8850; "on this SoC" in that report refers to his SoC, not to this tablet.
+[DroidVM](https://github.com/Droid-VM/DroidVM) (checked at commit 5412389)
+lists Gunyah support in `app/src/main/assets/data/gunyah.json` for SM7635/7675,
+SM8650, SM8750 and SM8850 only; SM8550 is absent. Its hypervisor picker offers
+Gunyah whenever `/dev/gunyah` exists (`VMHypervisor.java`), which is why the
+option appears on this tablet under One UI, and its log helper maps crosvm's
+`failed to create vm: Invalid argument` on Gunyah to "The Gunyah version on
+your device is too old (for example, Snapdragon 8 Gen 2)". Its SM8650 fixes
+(the two Andy312432 commits above) are host kernel memory/SCM changes and do
+not alter RM policy.
+
+The `hyp` partition carries an MBNv7 signature chained to
+"SRoT MBNv7 Image Signing Root CA 6", verified by XBL before ABL runs, and has
+no `_b` copy. The unlocked bootloader state is enforced by ABL for AVB images
+and does not relax that check, so a modified hypervisor would stop the boot
+chain before Download Mode is reachable.
+
 ### One UI firmware provenance and lifecycle-gate audit
 
 The locally retained hybrid One UI 8 package
