@@ -78,6 +78,27 @@ module_param(idle_refresh, uint, 0644);
 MODULE_PARM_DESC(idle_refresh,
 		 "refresh (Hz) after 1 s without new frames: 120 (off), 60 or 30");
 
+/*
+ * How the panel gets there.  0: keep the 120 Hz drive and repeat frames
+ * ("PHS").  1: lower the drive itself ("HS": 60 10, B9 AA AA AA AA), which is
+ * what Android uses for its 60 and 30 Hz modes.  Samsung pairs the HS drive
+ * with a per-brightness gamma offset (GLUT) that is not loaded yet, so 1 is
+ * for power measurements only: colours can shift slightly at low brightness.
+ */
+static unsigned int idle_drive;
+module_param(idle_drive, uint, 0644);
+MODULE_PARM_DESC(idle_drive,
+		 "0: frame skip at the 120 Hz drive, 1: lower drive (experimental)");
+
+/* VRR_SETTING modes from Samsung's panel data. */
+enum ana38407_vrr_mode {
+	ANA38407_VRR_120HS,
+	ANA38407_VRR_60PHS,
+	ANA38407_VRR_30PHS,
+	ANA38407_VRR_60HS,
+	ANA38407_VRR_30HS,
+};
+
 #define ANA38407_IDLE_DELAY_MS	1000
 
 /* Set by the panel at probe, called by the DPU at every frame kickoff. */
@@ -94,8 +115,8 @@ struct ana38407 {
 	struct delayed_work fod_watchdog;
 	struct delayed_work idle_work;
 	struct work_struct active_work;
-	/* The frame-skip value the DDIC holds (DD register); 0 is 120 Hz. */
-	u8 vrr_skip;
+	/* The VRR_SETTING mode the DDIC holds; ANA38407_VRR_120HS is 0. */
+	u8 vrr_mode;
 	u16 user_brightness;
 	bool prepared;
 	bool enabled;
@@ -183,42 +204,62 @@ static int ana38407_write_brightness_locked(struct ana38407 *ctx, u16 brightness
 	return ret;
 }
 
-static u8 ana38407_skip_for(unsigned int hz)
+static u8 ana38407_mode_for(unsigned int hz)
 {
+	bool lower_drive = READ_ONCE(idle_drive);
+
 	switch (hz) {
 	case 60:
-		return 0x01;	/* 60PHS */
+		return lower_drive ? ANA38407_VRR_60HS : ANA38407_VRR_60PHS;
 	case 30:
-		return 0x03;	/* 30PHS */
+		return lower_drive ? ANA38407_VRR_30HS : ANA38407_VRR_30PHS;
 	default:
-		return 0x00;	/* 120HS */
+		return ANA38407_VRR_120HS;
 	}
 }
 
 /*
- * VRR_SETTING from Samsung's panel data for the 120 Hz drive ("60 00") with
- * a frame-skip value; the revision C and later branch (this panel reports
- * 80 00 04, revision D) also writes B9 80 00 00 00.  Gamma needs no change:
- * only the 60/30 HS drive modes load a GLUT offset, PHS modes keep zeros.
+ * VRR_SETTING from Samsung's panel data: register 60 selects the 120 Hz
+ * (00) or 60 Hz (10) drive, DD the number of repeated frames, and the
+ * revision C and later branch (this panel reports 80 00 04, revision D)
+ * writes B9 80 00 00 00, or AA AA AA AA for the 60 Hz drive.
  */
-static int ana38407_write_vrr_locked(struct ana38407 *ctx, u8 skip)
+static int ana38407_write_vrr_locked(struct ana38407 *ctx, u8 mode)
 {
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 	unsigned long mode_flags = ctx->dsi->mode_flags;
+	bool hs60 = mode == ANA38407_VRR_60HS || mode == ANA38407_VRR_30HS;
+	u8 skip;
+
+	switch (mode) {
+	case ANA38407_VRR_60PHS:
+	case ANA38407_VRR_30HS:
+		skip = 0x01;
+		break;
+	case ANA38407_VRR_30PHS:
+		skip = 0x03;
+		break;
+	default:
+		skip = 0x00;
+		break;
+	}
 
 	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf1, 0x5a, 0x5a);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x60, 0x00);
+	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0x60, hs60 ? 0x10 : 0x00);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x13, 0xdd);
 	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0xdd, skip);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x10, 0xb9);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb9, 0x80, 0x00, 0x00, 0x00);
+	if (hs60)
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb9, 0xaa, 0xaa, 0xaa, 0xaa);
+	else
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb9, 0x80, 0x00, 0x00, 0x00);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf1, 0xa5, 0xa5);
 	ctx->dsi->mode_flags = mode_flags;
 	if (!dsi_ctx.accum_err)
-		ctx->vrr_skip = skip;
+		ctx->vrr_mode = mode;
 
 	return dsi_ctx.accum_err;
 }
@@ -233,7 +274,7 @@ static void ana38407_frame_activity(void)
 
 	if (!ctx)
 		return;
-	if (READ_ONCE(ctx->vrr_skip))
+	if (READ_ONCE(ctx->vrr_mode))
 		queue_work(system_highpri_wq, &ctx->active_work);
 	if (hz == 60 || hz == 30)
 		mod_delayed_work(system_wq, &ctx->idle_work,
@@ -245,8 +286,8 @@ static void ana38407_active_work(struct work_struct *work)
 	struct ana38407 *ctx = container_of(work, struct ana38407, active_work);
 
 	mutex_lock(&ctx->lock);
-	if (ctx->enabled && ctx->vrr_skip)
-		ana38407_write_vrr_locked(ctx, 0x00);
+	if (ctx->enabled && ctx->vrr_mode)
+		ana38407_write_vrr_locked(ctx, ANA38407_VRR_120HS);
 	mutex_unlock(&ctx->lock);
 }
 
@@ -254,13 +295,13 @@ static void ana38407_idle_work(struct work_struct *work)
 {
 	struct ana38407 *ctx = container_of(to_delayed_work(work),
 					    struct ana38407, idle_work);
-	u8 skip = ana38407_skip_for(READ_ONCE(idle_refresh));
+	u8 mode = ana38407_mode_for(READ_ONCE(idle_refresh));
 
 	mutex_lock(&ctx->lock);
 	/* Fingerprint HBM timing assumes 120 Hz. */
 	if (ctx->enabled && !ctx->fod_mode && !ctx->fod_circle &&
-	    ctx->vrr_skip != skip)
-		ana38407_write_vrr_locked(ctx, skip);
+	    ctx->vrr_mode != mode)
+		ana38407_write_vrr_locked(ctx, mode);
 	mutex_unlock(&ctx->lock);
 }
 
@@ -535,7 +576,7 @@ static int ana38407_on(struct ana38407 *ctx)
 
 	/* VRR_SETTING, last, as Samsung's power-on: the 120 Hz drive. */
 	if (!dsi_ctx.accum_err)
-		dsi_ctx.accum_err = ana38407_write_vrr_locked(ctx, 0x00);
+		dsi_ctx.accum_err = ana38407_write_vrr_locked(ctx, ANA38407_VRR_120HS);
 
 	return dsi_ctx.accum_err;
 }
@@ -655,7 +696,7 @@ static int ana38407_unprepare(struct drm_panel *panel)
 	ret = ana38407_sleep_in(ctx);
 	ctx->enabled = false;
 	ctx->prepared = false;
-	ctx->vrr_skip = 0;	/* the reset puts the DDIC back to its defaults */
+	ctx->vrr_mode = ANA38407_VRR_120HS;	/* the reset puts the DDIC back to its defaults */
 	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
 	regulator_bulk_disable(ARRAY_SIZE(ana38407_supplies), ctx->supplies);
 
@@ -798,8 +839,8 @@ static ssize_t fod_mode_store(struct device *dev,
 
 	if (enable) {
 		/* Samsung's HBM and the 35 ms settle assume the 120 Hz drive. */
-		if (ctx->vrr_skip)
-			ana38407_write_vrr_locked(ctx, 0x00);
+		if (ctx->vrr_mode)
+			ana38407_write_vrr_locked(ctx, ANA38407_VRR_120HS);
 		ret = ana38407_write_fod_locked(ctx, true);
 		if (ret) {
 			/* A failed sequence may have raised HBM; restore normal mode. */
