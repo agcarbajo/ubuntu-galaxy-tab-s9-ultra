@@ -178,6 +178,11 @@ module_param_cb(idle_delay_ms, &ana38407_uint_param_ops, &idle_delay_ms, 0644);
 MODULE_PARM_DESC(idle_delay_ms,
 		 "ms without frames or input before the panel drops to idle_refresh");
 
+static unsigned int glut_order;
+module_param(glut_order, uint, 0644);
+MODULE_PARM_DESC(glut_order,
+		 "gamma offset vs drive change: 0 GLUT+VRR, 1 VRR+GLUT, 2 VRR, TE, GLUT, 3 GLUT, TE, VRR, 4 no GLUT (diagnostic)");
+
 static bool te_sync = true;
 module_param(te_sync, bool, 0644);
 MODULE_PARM_DESC(te_sync,
@@ -419,55 +424,103 @@ static void ana38407_glut_multi(struct ana38407 *ctx,
 }
 
 /*
- * BRIGHTNESS_SETTING's GLUT_SETTING followed by VRR_SETTING: register 60
- * selects the 120 Hz (00) or 60 Hz (10) drive, DD the number of repeated
- * frames, and the revision C and later branch (this panel reports 80 00 04,
- * revision D) writes B9 80 00 00 00, or AA AA AA AA for the 60 Hz drive.
- * Only what differs from the DDIC's state is sent unless @force.
+ * VRR_SETTING: register 60 selects the 120 Hz (00) or 60 Hz (10) drive, DD
+ * the number of repeated frames, and the revision C and later branch (this
+ * panel reports 80 00 04, revision D) writes B9 80 00 00 00, or AA AA AA AA
+ * for the 60 Hz drive.  Inside the caller's F0/F1 unlock.
+ */
+static void ana38407_vrr_multi(struct mipi_dsi_multi_context *dsi_ctx,
+			       const struct ana38407_vrr_desc *desc)
+{
+	mipi_dsi_dcs_write_var_seq_multi(dsi_ctx, 0x60, desc->hs60 ? 0x10 : 0x00);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xb0, 0x13, 0xdd);
+	mipi_dsi_dcs_write_var_seq_multi(dsi_ctx, 0xdd, desc->skip);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xb0, 0x10, 0xb9);
+	if (desc->hs60)
+		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xb9, 0xaa, 0xaa, 0xaa, 0xaa);
+	else
+		mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xb9, 0x80, 0x00, 0x00, 0x00);
+}
+
+static void ana38407_unlock_multi(struct mipi_dsi_multi_context *dsi_ctx)
+{
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xf0, 0x5a, 0x5a);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xf1, 0x5a, 0x5a);
+}
+
+static void ana38407_lock_multi(struct mipi_dsi_multi_context *dsi_ctx)
+{
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xf0, 0xa5, 0xa5);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xf1, 0xa5, 0xa5);
+}
+
+/*
+ * BRIGHTNESS_SETTING's GLUT_SETTING followed by VRR_SETTING.  Only what
+ * differs from the DDIC's state is sent unless @force.
+ *
+ * glut_order picks how the gamma offset meets the drive change, to find the
+ * one that does not dim the switching frame: 0 Samsung's order (GLUT, then
+ * VRR), 1 VRR then GLUT, 2 VRR then GLUT one TE later, 3 GLUT then VRR one
+ * TE later, 4 no GLUT at all (diagnostic: wrong colours at low brightness).
  */
 static int ana38407_write_mode_locked(struct ana38407 *ctx, u8 mode, bool force)
 {
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 	const struct ana38407_vrr_desc *desc = &ana38407_vrr[mode];
 	unsigned long mode_flags = ctx->dsi->mode_flags;
-	int row = desc->hs60 ? ana38407_glut_row(ctx->user_brightness) : -1;
+	unsigned int order = READ_ONCE(glut_order);
+	int row = desc->hs60 && order != 4 ?
+		  ana38407_glut_row(ctx->user_brightness) : -1;
 	bool glut = force || row != ctx->glut_row;
 	bool vrr = force || mode != ctx->vrr_mode;
+	bool sync = vrr && ctx->enabled && READ_ONCE(te_sync);
 
 	if (!glut && !vrr)
 		return 0;
+	if (!glut || !vrr)
+		order = 0;
 
 	/*
 	 * A drive change and its gamma offset must reach the DDIC within one
 	 * frame: split across a frame boundary, the panel shows one frame with
-	 * the new offset on the old drive (or the reverse), a visible blink.  So
-	 * send them right after a TE, at high speed.
+	 * the new offset on the old drive (or the reverse).  So send them right
+	 * after a TE, at high speed.
 	 */
-	if (vrr && ctx->enabled && READ_ONCE(te_sync)) {
+	if (sync) {
 		dpu_wait_for_te(120);
 		ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 	} else {
 		ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 	}
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf1, 0x5a, 0x5a);
-	if (glut)
+	ana38407_unlock_multi(&dsi_ctx);
+	switch (order) {
+	case 1:
+		ana38407_vrr_multi(&dsi_ctx, desc);
 		ana38407_glut_multi(ctx, &dsi_ctx, row);
-	if (vrr) {
-		mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0x60,
-						 desc->hs60 ? 0x10 : 0x00);
-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x13, 0xdd);
-		mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0xdd, desc->skip);
-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x10, 0xb9);
-		if (desc->hs60)
-			mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb9,
-						     0xaa, 0xaa, 0xaa, 0xaa);
+		break;
+	case 2:
+	case 3:
+		if (order == 2)
+			ana38407_vrr_multi(&dsi_ctx, desc);
 		else
-			mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb9,
-						     0x80, 0x00, 0x00, 0x00);
+			ana38407_glut_multi(ctx, &dsi_ctx, row);
+		ana38407_lock_multi(&dsi_ctx);
+		if (sync)
+			dpu_wait_for_te(120);
+		ana38407_unlock_multi(&dsi_ctx);
+		if (order == 2)
+			ana38407_glut_multi(ctx, &dsi_ctx, row);
+		else
+			ana38407_vrr_multi(&dsi_ctx, desc);
+		break;
+	default:
+		if (glut)
+			ana38407_glut_multi(ctx, &dsi_ctx, row);
+		if (vrr)
+			ana38407_vrr_multi(&dsi_ctx, desc);
+		break;
 	}
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf1, 0xa5, 0xa5);
+	ana38407_lock_multi(&dsi_ctx);
 	ctx->dsi->mode_flags = mode_flags;
 	if (!dsi_ctx.accum_err && vrr) {
 		dev_dbg(&ctx->dsi->dev, "refresh %s\n", desc->name);
