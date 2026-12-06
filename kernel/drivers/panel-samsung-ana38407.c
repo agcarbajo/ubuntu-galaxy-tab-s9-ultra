@@ -1546,8 +1546,7 @@ static int ana38407_probe(struct mipi_dsi_device *dsi)
 	};
 	ret = input_register_handler(&ctx->input_handler);
 	if (ret)
-		dev_warn(dev, "no input boost: %d
-", ret);
+		dev_warn(dev, "no input boost: %d\n", ret);
 	else
 		ctx->input_registered = true;
 
