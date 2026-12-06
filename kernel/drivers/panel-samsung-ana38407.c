@@ -89,6 +89,12 @@ static const u8 ana38407_expected_id[3] = { 0x80, 0x00, 0x04 };
  *   PHS  keep the 120 Hz drive and repeat frames (DD = number of repeats):
  *        60PHS, 30PHS, 24PHS and 10PHS.  No gamma change.
  *
+ * Only the lower drive saves power.  Battery current of the whole tablet,
+ * unplugged, screen static at WRDISBV 311, three rounds of 40 s per mode
+ * (6 Dec 2026): 120HS 957-978 mA, 60HS 772-789 mA, 30HS 785-809 mA, every
+ * PHS mode 945-975 mA.  So the policy uses 60HS (30HS saves nothing more and
+ * answers a new frame half as fast); the PHS modes stay for force_mode.
+ *
  * Three things pick the mode:
  *
  *   - Activity.  A frame kickoff from the DPU, or input from a touchscreen,
@@ -98,12 +104,15 @@ static const u8 ana38407_expected_id[3] = { 0x80, 0x00, 0x04 };
  *   - Idle.  idle_delay_ms after the last activity the panel drops straight
  *     to idle_refresh.  The change is sent right after a TE so that the
  *     drive and its gamma offset take effect on the same frame.
- *   - GNOME's variable refresh rate.  Mutter sets the CRTC's VRR_ENABLED for
- *     a fullscreen surface when the user picked a variable refresh rate (the
- *     connector reports vrr_capable).  The cadence of those frames is then
- *     measured at 120 Hz and the panel follows it with the lowest mode that
- *     is a whole multiple of it: 24 fps video at 24 Hz, 30 at 30, 60 at 60.
- *     Every few seconds the panel returns to 120 Hz briefly to measure again.
+ *   - Content cadence.  Frames that keep arriving at a steady 30 or 60 fps
+ *     (a video, a game) are measured at 120 Hz and the panel follows them on
+ *     the lower drive: 30 fps at 30HS, 60 fps at 60HS.  Desktop animations
+ *     run at 120 fps and keep 120 Hz; input always returns to it.  Every
+ *     ANA38407_VRR_HOLD_MS the panel goes back to 120 Hz to measure again.
+ *     This covers GNOME's variable refresh rate too: Mutter sets the CRTC's
+ *     VRR_ENABLED for a fullscreen surface when the user picked a variable
+ *     refresh rate (the connector reports vrr_capable), and then presents
+ *     each frame as soon as it is ready instead of on a fixed clock.
  *
  * 10 Hz leaves a TE period longer than the DPU's 84 ms kickoff timeout, so
  * the policy never picks 10PHS; force_mode can, for measurements.
@@ -154,7 +163,7 @@ static const struct kernel_param_ops ana38407_uint_param_ops = {
 	.get = param_get_uint,
 };
 
-static unsigned int idle_refresh = 30;
+static unsigned int idle_refresh = 60;
 module_param_cb(idle_refresh, &ana38407_uint_param_ops, &idle_refresh, 0644);
 MODULE_PARM_DESC(idle_refresh,
 		 "refresh (Hz) of a still screen: 120 (off), 60, 30 or 24");
@@ -174,10 +183,15 @@ module_param(te_sync, bool, 0644);
 MODULE_PARM_DESC(te_sync,
 		 "send refresh changes right after a TE, at high speed, so they land on one frame");
 
+static bool follow_content = true;
+module_param(follow_content, bool, 0644);
+MODULE_PARM_DESC(follow_content,
+		 "follow content at a steady 30 or 60 fps with the panel's lower drive");
+
 static bool follow_vrr = true;
 module_param(follow_vrr, bool, 0644);
 MODULE_PARM_DESC(follow_vrr,
-		 "follow the frame cadence of fullscreen content when the desktop enables VRR");
+		 "follow the content's cadence when the desktop enables VRR, even with follow_content off");
 
 static bool input_boost = true;
 module_param(input_boost, bool, 0644);
@@ -234,7 +248,7 @@ MODULE_PARM_DESC(current_mode, "the mode the panel runs now");
 /* Frames measured at 120 Hz before a VRR cadence is trusted. */
 #define ANA38407_VRR_SAMPLES		12
 /* How long a followed cadence is kept before measuring it again. */
-#define ANA38407_VRR_HOLD_MS		4000
+#define ANA38407_VRR_HOLD_MS		8000
 
 /* Set by the panel at probe, called by the DPU at every frame kickoff. */
 extern void (*dpu_frame_vrr_hook)(bool vrr_enabled);
@@ -481,13 +495,14 @@ static u8 ana38407_rate_mode(unsigned int hz)
 
 /*
  * The lowest panel rate whose period is a whole multiple of a steady frame
- * interval measured at 120 Hz, where every frame lands on a TE: 24 fps is
- * exactly five TEs, 30 fps four, 60 fps two.  Anything that is not steady
- * within 1/8, or fits no rate within 2 %, stays at 120 Hz.
+ * interval measured at 120 Hz, where every frame lands on a TE: 30 fps is
+ * exactly four TEs, 60 fps two (15 fps fits 30 Hz).  Anything that is not
+ * steady within 1/8, or fits no rate within 2 % (24 fps among them), stays
+ * at 120 Hz, which shows it without judder.
  */
 static u8 ana38407_vrr_cadence(const u32 *interval_us, int n)
 {
-	static const unsigned int rates[] = { 24, 30, 60 };
+	static const unsigned int rates[] = { 30, 60 };
 	u32 min = U32_MAX, max = 0;
 	u64 sum = 0;
 	u32 avg;
@@ -626,7 +641,7 @@ static void ana38407_frame_kickoff(bool vrr)
 	ctx->last_kick = now;
 	ctx->last_activity = now;
 
-	if (!vrr || !READ_ONCE(follow_vrr)) {
+	if (!(READ_ONCE(follow_content) || (vrr && READ_ONCE(follow_vrr)))) {
 		ctx->vrr_follow = ANA38407_VRR_AUTO;
 		ctx->vrr_count = 0;
 	} else if (ctx->vrr_follow != ANA38407_VRR_AUTO &&
