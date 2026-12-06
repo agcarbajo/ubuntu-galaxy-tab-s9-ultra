@@ -74,7 +74,30 @@ static const u8 ana38407_expected_id[3] = { 0x80, 0x00, 0x04 };
  * are not offered.  120 turns it off.
  */
 static unsigned int idle_refresh = 120;
-module_param(idle_refresh, uint, 0644);
+
+struct ana38407;
+static struct ana38407 *ana38407_idle_panel;
+static void ana38407_idle_reschedule(void);
+
+/*
+ * The idle work is otherwise only armed by a frame kickoff, so on a screen
+ * that is already still a new setting would wait for the next frame.
+ */
+static int ana38407_idle_param_set(const char *val, const struct kernel_param *kp)
+{
+	int ret = param_set_uint(val, kp);
+
+	if (!ret)
+		ana38407_idle_reschedule();
+	return ret;
+}
+
+static const struct kernel_param_ops ana38407_idle_param_ops = {
+	.set = ana38407_idle_param_set,
+	.get = param_get_uint,
+};
+
+module_param_cb(idle_refresh, &ana38407_idle_param_ops, &idle_refresh, 0644);
 MODULE_PARM_DESC(idle_refresh,
 		 "refresh (Hz) after 1 s without new frames: 120 (off), 60 or 30");
 
@@ -86,7 +109,7 @@ MODULE_PARM_DESC(idle_refresh,
  * for power measurements only: colours can shift slightly at low brightness.
  */
 static unsigned int idle_drive;
-module_param(idle_drive, uint, 0644);
+module_param_cb(idle_drive, &ana38407_idle_param_ops, &idle_drive, 0644);
 MODULE_PARM_DESC(idle_drive,
 		 "0: frame skip at the 120 Hz drive, 1: lower drive (experimental)");
 
@@ -264,7 +287,14 @@ static int ana38407_write_vrr_locked(struct ana38407 *ctx, u8 mode)
 	return dsi_ctx.accum_err;
 }
 
-static struct ana38407 *ana38407_idle_panel;
+static void ana38407_idle_reschedule(void)
+{
+	struct ana38407 *ctx = READ_ONCE(ana38407_idle_panel);
+
+	if (ctx)
+		mod_delayed_work(system_wq, &ctx->idle_work,
+				 msecs_to_jiffies(ANA38407_IDLE_DELAY_MS));
+}
 
 /* The DPU's kickoff hook: content moves, so leave frame skip at once. */
 static void ana38407_frame_activity(void)
