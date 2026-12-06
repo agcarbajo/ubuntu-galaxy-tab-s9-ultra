@@ -1,0 +1,65 @@
+diff -ru a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c	2026-12-06 21:08:38.532813512 +0100
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c	2026-12-06 21:08:38.552813516 +0100
+@@ -45,6 +45,14 @@
+ void (*dpu_frame_activity_hook)(void);
+ EXPORT_SYMBOL_GPL(dpu_frame_activity_hook);
+ 
++/*
++ * The same, with the CRTC's VRR_ENABLED: GNOME sets it for fullscreen content
++ * when the user picked a variable refresh rate, and the panel then follows
++ * the content's frame cadence instead of idling.
++ */
++void (*dpu_frame_vrr_hook)(bool vrr_enabled);
++EXPORT_SYMBOL_GPL(dpu_frame_vrr_hook);
++
+ #define DPU_DEBUG_ENC(e, fmt, ...) DRM_DEBUG_ATOMIC("enc%d " fmt,\
+ 		(e) ? (e)->base.base.id : -1, ##__VA_ARGS__)
+ 
+@@ -2177,6 +2185,13 @@
+ 		if (hook)
+ 			hook();
+ 	}
++	{
++		void (*vrr_hook)(bool) = READ_ONCE(dpu_frame_vrr_hook);
++
++		if (vrr_hook)
++			vrr_hook(drm_enc->crtc && drm_enc->crtc->state &&
++				 drm_enc->crtc->state->vrr_enabled);
++	}
+ 
+ 	/* All phys encs are ready to go, trigger the kickoff */
+ 	_dpu_encoder_kickoff_phys(dpu_enc);
+diff -ru a/drivers/gpu/drm/msm/dsi/dsi_manager.c b/drivers/gpu/drm/msm/dsi/dsi_manager.c
+--- a/drivers/gpu/drm/msm/dsi/dsi_manager.c	2026-12-06 21:08:38.536813513 +0100
++++ b/drivers/gpu/drm/msm/dsi/dsi_manager.c	2026-12-06 21:08:38.552813516 +0100
+@@ -452,6 +452,15 @@
+ 	.mode_valid = dsi_mgr_bridge_mode_valid,
+ };
+ 
++/*
++ * Set by a command-mode panel driver that chooses its own refresh rate (the
++ * Tab S9 Ultra's ANA38407), before the host binds: the connector then
++ * reports vrr_capable, so the desktop can offer a variable refresh rate and
++ * set the CRTC's VRR_ENABLED, which the DPU passes on to the panel.
++ */
++bool msm_dsi_panel_vrr_capable;
++EXPORT_SYMBOL_GPL(msm_dsi_panel_vrr_capable);
++
+ /* initialize bridge */
+ int msm_dsi_manager_connector_init(struct msm_dsi *msm_dsi,
+ 				   struct drm_encoder *encoder)
+@@ -485,6 +494,13 @@
+ 		return PTR_ERR(connector);
+ 	}
+ 
++	if (READ_ONCE(msm_dsi_panel_vrr_capable)) {
++		ret = drm_connector_attach_vrr_capable_property(connector);
++		if (ret)
++			return ret;
++		drm_connector_set_vrr_capable_property(connector, true);
++	}
++
+ 	return 0;
+ }
+ 

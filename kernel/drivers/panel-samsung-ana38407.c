@@ -7,18 +7,22 @@
  * The DCS init/exit sequences and timings were recovered from the Samsung
  * open-source drop (opensource.samsung.com, SM-X910_EUR_16) panel data file and
  * from the stock DTBO; see docs/panel-ana38407-bringup.md.  Samsung's
- * proprietary gamma/VRR/ACL/mdnie machinery is intentionally NOT ported: the
- * DPU switches refresh rate by mode-set, and brightness goes through the
- * standard DCS 0x51 path.
+ * ACL/mdnie machinery is not ported and brightness goes through the standard
+ * DCS 0x51 path.  The panel-side refresh rate and the gamma offset that goes
+ * with its 60 Hz drive are (see "Refresh rate" below).
  */
 
 #include <linux/backlight.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
+#include <linux/input.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/regulator/consumer.h>
+#include <linux/spinlock.h>
+#include <linux/string.h>
 #include <linux/workqueue.h>
 
 #include <drm/display/drm_dsc.h>
@@ -26,6 +30,8 @@
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_panel.h>
+
+#include "panel-samsung-ana38407-glut.h"
 
 /*
  * DCS 0x51 carries 11 significant bits on this DDIC, not 12: Samsung's own
@@ -66,24 +72,74 @@ static const u8 ana38407_expected_id[3] = { 0x80, 0x00, 0x04 };
  */
 
 /*
- * Idle refresh, as Android does on this panel: while the screen is static the
- * DDIC keeps its 120 Hz drive but repeats frames ("PHS" frame skip), which is
- * what saves the panel's power; a new frame puts it back to 120 at once.  The
- * stock data (GTS9U_ANA38407_AMSA46AS02 VRR_SETTING) also has 24 and 10 Hz;
- * those leave a TE period close to the DPU's 84 ms kickoff timeout, so they
- * are not offered.  120 turns it off.
+ * Refresh rate.  The panel is a command-mode DSI panel: the SoC only sends a
+ * frame when something changed, and between frames the DDIC refreshes the
+ * OLED from its own memory.  What costs power while the screen is still is
+ * that panel-side refresh, so the rate is chosen here, as Samsung does under
+ * Android, rather than through DRM mode sets.
+ *
+ * VRR_SETTING in Samsung's panel data (GTS9U_ANA38407_AMSA46AS02.dat) has two
+ * ways down from 120 Hz:
+ *
+ *   HS   lower the drive itself (register 60 = 10, B9 AA AA AA AA): 60HS, and
+ *        30HS as 60HS repeating every frame once.  Samsung pairs this drive
+ *        with a per-brightness gamma offset table (GLUT_OFFSET_60HS, loaded
+ *        from panel-samsung-ana38407-glut.h); without it colours shift at
+ *        low brightness.
+ *   PHS  keep the 120 Hz drive and repeat frames (DD = number of repeats):
+ *        60PHS, 30PHS, 24PHS and 10PHS.  No gamma change.
+ *
+ * Three things pick the mode:
+ *
+ *   - Activity.  A frame kickoff from the DPU, or input from a touchscreen,
+ *     pen, keyboard or mouse, puts the panel back to 120 Hz at once.  Input
+ *     arrives before the frame it causes, so the first frame after a pause
+ *     no longer waits for a slow TE.
+ *   - Idle.  idle_delay_ms after the last activity the panel drops to 60 Hz,
+ *     and after three times that to idle_refresh.
+ *   - GNOME's variable refresh rate.  Mutter sets the CRTC's VRR_ENABLED for
+ *     a fullscreen surface when the user picked a variable refresh rate (the
+ *     connector reports vrr_capable).  The cadence of those frames is then
+ *     measured at 120 Hz and the panel follows it with the lowest mode that
+ *     is a whole multiple of it: 24 fps video at 24 Hz, 30 at 30, 60 at 60.
+ *     Every few seconds the panel returns to 120 Hz briefly to measure again.
+ *
+ * 10 Hz leaves a TE period longer than the DPU's 84 ms kickoff timeout, so
+ * the policy never picks 10PHS; force_mode can, for measurements.
  */
-static unsigned int idle_refresh = 120;
+enum ana38407_vrr_mode {
+	ANA38407_VRR_120HS,
+	ANA38407_VRR_60HS,
+	ANA38407_VRR_30HS,
+	ANA38407_VRR_60PHS,
+	ANA38407_VRR_30PHS,
+	ANA38407_VRR_24PHS,
+	ANA38407_VRR_10PHS,
+	ANA38407_VRR_COUNT,
+	ANA38407_VRR_AUTO = 0xff,
+};
+
+static const struct ana38407_vrr_desc {
+	const char *name;
+	u8 hz;
+	bool hs60;	/* 60 Hz drive, needs the GLUT offset */
+	u8 skip;	/* DD: frames repeated after each one */
+} ana38407_vrr[ANA38407_VRR_COUNT] = {
+	[ANA38407_VRR_120HS] = { "120HS", 120, false, 0x00 },
+	[ANA38407_VRR_60HS]  = { "60HS",   60, true,  0x00 },
+	[ANA38407_VRR_30HS]  = { "30HS",   30, true,  0x01 },
+	[ANA38407_VRR_60PHS] = { "60PHS",  60, false, 0x01 },
+	[ANA38407_VRR_30PHS] = { "30PHS",  30, false, 0x03 },
+	[ANA38407_VRR_24PHS] = { "24PHS",  24, false, 0x04 },
+	[ANA38407_VRR_10PHS] = { "10PHS",  10, false, 0x0b },
+};
 
 struct ana38407;
 static struct ana38407 *ana38407_idle_panel;
 static void ana38407_idle_reschedule(void);
 
-/*
- * The idle work is otherwise only armed by a frame kickoff, so on a screen
- * that is already still a new setting would wait for the next frame.
- */
-static int ana38407_idle_param_set(const char *val, const struct kernel_param *kp)
+/* A changed setting applies at once, not at the next frame. */
+static int ana38407_uint_param_set(const char *val, const struct kernel_param *kp)
 {
 	int ret = param_set_uint(val, kp);
 
@@ -92,40 +148,92 @@ static int ana38407_idle_param_set(const char *val, const struct kernel_param *k
 	return ret;
 }
 
-static const struct kernel_param_ops ana38407_idle_param_ops = {
-	.set = ana38407_idle_param_set,
+static const struct kernel_param_ops ana38407_uint_param_ops = {
+	.set = ana38407_uint_param_set,
 	.get = param_get_uint,
 };
 
-module_param_cb(idle_refresh, &ana38407_idle_param_ops, &idle_refresh, 0644);
+static unsigned int idle_refresh = 30;
+module_param_cb(idle_refresh, &ana38407_uint_param_ops, &idle_refresh, 0644);
 MODULE_PARM_DESC(idle_refresh,
-		 "refresh (Hz) after 1 s without new frames: 120 (off), 60 or 30");
+		 "refresh (Hz) of a still screen: 120 (off), 60, 30 or 24");
 
-/*
- * How the panel gets there.  0: keep the 120 Hz drive and repeat frames
- * ("PHS").  1: lower the drive itself ("HS": 60 10, B9 AA AA AA AA), which is
- * what Android uses for its 60 and 30 Hz modes.  Samsung pairs the HS drive
- * with a per-brightness gamma offset (GLUT) that is not loaded yet, so 1 is
- * for power measurements only: colours can shift slightly at low brightness.
- */
-static unsigned int idle_drive;
-module_param_cb(idle_drive, &ana38407_idle_param_ops, &idle_drive, 0644);
+static unsigned int idle_drive = 1;
+module_param_cb(idle_drive, &ana38407_uint_param_ops, &idle_drive, 0644);
 MODULE_PARM_DESC(idle_drive,
-		 "0: frame skip at the 120 Hz drive, 1: lower drive (experimental)");
+		 "how 60 and 30 Hz are reached: 1 lower drive with gamma offset (HS), 0 frame repeat (PHS)");
 
-/* VRR_SETTING modes from Samsung's panel data. */
-enum ana38407_vrr_mode {
-	ANA38407_VRR_120HS,
-	ANA38407_VRR_60PHS,
-	ANA38407_VRR_30PHS,
-	ANA38407_VRR_60HS,
-	ANA38407_VRR_30HS,
+static unsigned int idle_delay_ms = 1000;
+module_param_cb(idle_delay_ms, &ana38407_uint_param_ops, &idle_delay_ms, 0644);
+MODULE_PARM_DESC(idle_delay_ms,
+		 "ms without frames or input before 60 Hz; idle_refresh after three times as long");
+
+static bool follow_vrr = true;
+module_param(follow_vrr, bool, 0644);
+MODULE_PARM_DESC(follow_vrr,
+		 "follow the frame cadence of fullscreen content when the desktop enables VRR");
+
+static bool input_boost = true;
+module_param(input_boost, bool, 0644);
+MODULE_PARM_DESC(input_boost, "return to 120 Hz on touch, pen, key or pointer input");
+
+static u8 force_mode = ANA38407_VRR_AUTO;
+
+static int ana38407_force_set(const char *val, const struct kernel_param *kp)
+{
+	char name[8];
+	int i;
+
+	strscpy(name, val, sizeof(name));
+	strim(name);
+	if (!strcasecmp(name, "auto")) {
+		WRITE_ONCE(force_mode, ANA38407_VRR_AUTO);
+		ana38407_idle_reschedule();
+		return 0;
+	}
+	for (i = 0; i < ANA38407_VRR_COUNT; i++) {
+		if (!strcasecmp(name, ana38407_vrr[i].name)) {
+			WRITE_ONCE(force_mode, i);
+			ana38407_idle_reschedule();
+			return 0;
+		}
+	}
+	return -EINVAL;
+}
+
+static int ana38407_force_get(char *buf, const struct kernel_param *kp)
+{
+	u8 mode = READ_ONCE(force_mode);
+
+	return sysfs_emit(buf, "%s\n", mode < ANA38407_VRR_COUNT ?
+			  ana38407_vrr[mode].name : "auto");
+}
+
+static const struct kernel_param_ops ana38407_force_ops = {
+	.set = ana38407_force_set,
+	.get = ana38407_force_get,
 };
+module_param_cb(force_mode, &ana38407_force_ops, NULL, 0644);
+MODULE_PARM_DESC(force_mode,
+		 "auto, or hold one mode: 120HS 60HS 30HS 60PHS 30PHS 24PHS 10PHS (for measurements)");
 
-#define ANA38407_IDLE_DELAY_MS	1000
+static int ana38407_current_get(char *buf, const struct kernel_param *kp);
+
+static const struct kernel_param_ops ana38407_current_ops = {
+	.get = ana38407_current_get,
+};
+module_param_cb(current_mode, &ana38407_current_ops, NULL, 0444);
+MODULE_PARM_DESC(current_mode, "the mode the panel runs now");
+
+/* Frames measured at 120 Hz before a VRR cadence is trusted. */
+#define ANA38407_VRR_SAMPLES		12
+/* How long a followed cadence is kept before measuring it again. */
+#define ANA38407_VRR_HOLD_MS		4000
 
 /* Set by the panel at probe, called by the DPU at every frame kickoff. */
-extern void (*dpu_frame_activity_hook)(void);
+extern void (*dpu_frame_vrr_hook)(bool vrr_enabled);
+/* Read by the DSI connector at bind: report vrr_capable to userspace. */
+extern bool msm_dsi_panel_vrr_capable;
 
 struct ana38407 {
 	struct drm_panel panel;
@@ -140,6 +248,18 @@ struct ana38407 {
 	struct work_struct active_work;
 	/* The VRR_SETTING mode the DDIC holds; ANA38407_VRR_120HS is 0. */
 	u8 vrr_mode;
+	/* The GLUT_OFFSET_60HS row the DDIC holds, -1 for zeros. */
+	int glut_row;
+	struct input_handler input_handler;
+	bool input_registered;
+	/* Activity and VRR cadence, written from the kickoff and input hooks. */
+	spinlock_t stat_lock;
+	ktime_t last_activity;
+	ktime_t last_kick;
+	u32 vrr_interval[ANA38407_VRR_SAMPLES];
+	u8 vrr_count;
+	u8 vrr_follow;
+	ktime_t vrr_follow_until;
 	u16 user_brightness;
 	bool prepared;
 	bool enabled;
@@ -227,64 +347,230 @@ static int ana38407_write_brightness_locked(struct ana38407 *ctx, u16 brightness
 	return ret;
 }
 
-static u8 ana38407_mode_for(unsigned int hz)
+static int ana38407_current_get(char *buf, const struct kernel_param *kp)
 {
-	bool lower_drive = READ_ONCE(idle_drive);
+	struct ana38407 *ctx = READ_ONCE(ana38407_idle_panel);
+	u8 mode = ctx ? READ_ONCE(ctx->vrr_mode) : ANA38407_VRR_120HS;
+
+	return sysfs_emit(buf, "%s\n", ana38407_vrr[mode].name);
+}
+
+/* GLUT_OFFSET_60HS row of the highest platform level at or below WRDISBV. */
+static int ana38407_glut_row(u16 brightness)
+{
+	int lo = 0, hi = ANA38407_GLUT_LEVELS - 1;
+
+	while (lo < hi) {
+		int mid = (lo + hi + 1) / 2;
+
+		if (ana38407_level_wrdisbv[mid] <= brightness)
+			lo = mid;
+		else
+			hi = mid - 1;
+	}
+	return ana38407_glut60_index[lo];
+}
+
+/*
+ * GLUT_SETTING from Samsung's panel data, inside the caller's F0 unlock:
+ * the row for the current level with the 60 Hz drive, zeros otherwise.
+ */
+static void ana38407_glut_multi(struct ana38407 *ctx,
+				struct mipi_dsi_multi_context *dsi_ctx, int row)
+{
+	u8 eb[1 + ANA38407_GLUT_EB_LEN] = { 0xeb };
+	u8 ec[1 + ANA38407_GLUT_EC_LEN] = { 0xec };
+
+	if (row >= 0) {
+		memcpy(eb + 1, ana38407_glut60_rows[row], ANA38407_GLUT_EB_LEN);
+		memcpy(ec + 1, ana38407_glut60_rows[row] + ANA38407_GLUT_EB_LEN,
+		       ANA38407_GLUT_EC_LEN);
+	}
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xb0, 0x91, 0xeb);
+	mipi_dsi_dcs_write_buffer_multi(dsi_ctx, eb, sizeof(eb));
+	mipi_dsi_dcs_write_buffer_multi(dsi_ctx, ec, sizeof(ec));
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xeb, 0x02);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0xb0, 0x26, 0x93);
+	mipi_dsi_dcs_write_seq_multi(dsi_ctx, 0x93, 0x20);
+	if (!dsi_ctx->accum_err)
+		ctx->glut_row = row;
+}
+
+/*
+ * BRIGHTNESS_SETTING's GLUT_SETTING followed by VRR_SETTING: register 60
+ * selects the 120 Hz (00) or 60 Hz (10) drive, DD the number of repeated
+ * frames, and the revision C and later branch (this panel reports 80 00 04,
+ * revision D) writes B9 80 00 00 00, or AA AA AA AA for the 60 Hz drive.
+ * Only what differs from the DDIC's state is sent unless @force.
+ */
+static int ana38407_write_mode_locked(struct ana38407 *ctx, u8 mode, bool force)
+{
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+	const struct ana38407_vrr_desc *desc = &ana38407_vrr[mode];
+	unsigned long mode_flags = ctx->dsi->mode_flags;
+	int row = desc->hs60 ? ana38407_glut_row(ctx->user_brightness) : -1;
+	bool glut = force || row != ctx->glut_row;
+	bool vrr = force || mode != ctx->vrr_mode;
+
+	if (!glut && !vrr)
+		return 0;
+
+	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf1, 0x5a, 0x5a);
+	if (glut)
+		ana38407_glut_multi(ctx, &dsi_ctx, row);
+	if (vrr) {
+		mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0x60,
+						 desc->hs60 ? 0x10 : 0x00);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x13, 0xdd);
+		mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0xdd, desc->skip);
+		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x10, 0xb9);
+		if (desc->hs60)
+			mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb9,
+						     0xaa, 0xaa, 0xaa, 0xaa);
+		else
+			mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb9,
+						     0x80, 0x00, 0x00, 0x00);
+	}
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf1, 0xa5, 0xa5);
+	ctx->dsi->mode_flags = mode_flags;
+	if (!dsi_ctx.accum_err && vrr) {
+		dev_dbg(&ctx->dsi->dev, "refresh %s\n", desc->name);
+		WRITE_ONCE(ctx->vrr_mode, mode);
+	}
+
+	return dsi_ctx.accum_err;
+}
+
+static u8 ana38407_rate_mode(unsigned int hz)
+{
+	bool hs = READ_ONCE(idle_drive);
 
 	switch (hz) {
 	case 60:
-		return lower_drive ? ANA38407_VRR_60HS : ANA38407_VRR_60PHS;
+		return hs ? ANA38407_VRR_60HS : ANA38407_VRR_60PHS;
 	case 30:
-		return lower_drive ? ANA38407_VRR_30HS : ANA38407_VRR_30PHS;
+		return hs ? ANA38407_VRR_30HS : ANA38407_VRR_30PHS;
+	case 24:
+		return ANA38407_VRR_24PHS;
 	default:
 		return ANA38407_VRR_120HS;
 	}
 }
 
 /*
- * VRR_SETTING from Samsung's panel data: register 60 selects the 120 Hz
- * (00) or 60 Hz (10) drive, DD the number of repeated frames, and the
- * revision C and later branch (this panel reports 80 00 04, revision D)
- * writes B9 80 00 00 00, or AA AA AA AA for the 60 Hz drive.
+ * The lowest panel rate whose period is a whole multiple of a steady frame
+ * interval measured at 120 Hz, where every frame lands on a TE: 24 fps is
+ * exactly five TEs, 30 fps four, 60 fps two.  Anything that is not steady
+ * within 1/8, or fits no rate within 2 %, stays at 120 Hz.
  */
-static int ana38407_write_vrr_locked(struct ana38407 *ctx, u8 mode)
+static u8 ana38407_vrr_cadence(const u32 *interval_us, int n)
 {
-	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
-	unsigned long mode_flags = ctx->dsi->mode_flags;
-	bool hs60 = mode == ANA38407_VRR_60HS || mode == ANA38407_VRR_30HS;
-	u8 skip;
+	static const unsigned int rates[] = { 24, 30, 60 };
+	u32 min = U32_MAX, max = 0;
+	u64 sum = 0;
+	u32 avg;
+	int i;
 
-	switch (mode) {
-	case ANA38407_VRR_60PHS:
-	case ANA38407_VRR_30HS:
-		skip = 0x01;
-		break;
-	case ANA38407_VRR_30PHS:
-		skip = 0x03;
-		break;
-	default:
-		skip = 0x00;
-		break;
+	for (i = 0; i < n; i++) {
+		min = min(min, interval_us[i]);
+		max = max(max, interval_us[i]);
+		sum += interval_us[i];
 	}
+	avg = div_u64(sum, n);
+	if (max - min > avg / 8)
+		return ANA38407_VRR_120HS;
 
-	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf1, 0x5a, 0x5a);
-	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0x60, hs60 ? 0x10 : 0x00);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x13, 0xdd);
-	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0xdd, skip);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x10, 0xb9);
-	if (hs60)
-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb9, 0xaa, 0xaa, 0xaa, 0xaa);
-	else
-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb9, 0x80, 0x00, 0x00, 0x00);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf1, 0xa5, 0xa5);
-	ctx->dsi->mode_flags = mode_flags;
-	if (!dsi_ctx.accum_err)
-		ctx->vrr_mode = mode;
+	for (i = 0; i < ARRAY_SIZE(rates); i++) {
+		u32 period = USEC_PER_SEC / rates[i];
+		u32 k = DIV_ROUND_CLOSEST(avg, period);
 
-	return dsi_ctx.accum_err;
+		/* the panel repeats each frame k times */
+		if (k >= 1 && abs((s32)avg - (s32)(k * period)) <= period / 50)
+			return ana38407_rate_mode(rates[i]);
+	}
+	return ANA38407_VRR_120HS;
+}
+
+/*
+ * The mode for @now under the policy described at the top, and in *next_ms
+ * how long until it would change by itself (0: not by itself).
+ */
+static u8 ana38407_target_locked(struct ana38407 *ctx, ktime_t now, s64 *next_ms)
+{
+	unsigned int delay = clamp(READ_ONCE(idle_delay_ms), 100U, 60000U);
+	unsigned int hz = READ_ONCE(idle_refresh);
+	u8 forced = READ_ONCE(force_mode);
+	unsigned long flags;
+	ktime_t last;
+	s64 idle_ms;
+	u8 follow;
+
+	*next_ms = 0;
+	if (forced < ANA38407_VRR_COUNT)
+		return forced;
+	/* Fingerprint HBM timing assumes 120 Hz. */
+	if (ctx->fod_mode || ctx->fod_circle)
+		return ANA38407_VRR_120HS;
+
+	spin_lock_irqsave(&ctx->stat_lock, flags);
+	last = ctx->last_activity;
+	follow = ctx->vrr_follow;
+	idle_ms = ktime_ms_delta(now, last);
+	if (follow != ANA38407_VRR_AUTO && idle_ms >= delay) {
+		/* The followed content stopped: plain idle from here. */
+		ctx->vrr_follow = ANA38407_VRR_AUTO;
+		ctx->vrr_count = 0;
+		follow = ANA38407_VRR_AUTO;
+	}
+	spin_unlock_irqrestore(&ctx->stat_lock, flags);
+
+	if (follow != ANA38407_VRR_AUTO) {
+		*next_ms = delay - idle_ms + 1;
+		return follow;
+	}
+	if (idle_ms < delay) {
+		*next_ms = delay - idle_ms + 1;
+		return ANA38407_VRR_120HS;
+	}
+	if (hz >= 120)
+		return ANA38407_VRR_120HS;
+	if (hz < 60 && idle_ms < 3 * delay) {
+		*next_ms = 3 * delay - idle_ms + 1;
+		return ana38407_rate_mode(60);
+	}
+	return ana38407_rate_mode(hz);
+}
+
+static void ana38407_evaluate(struct ana38407 *ctx)
+{
+	s64 next_ms = 0;
+	u8 mode;
+
+	mutex_lock(&ctx->lock);
+	if (ctx->enabled) {
+		mode = ana38407_target_locked(ctx, ktime_get(), &next_ms);
+		if (mode != ctx->vrr_mode)
+			ana38407_write_mode_locked(ctx, mode, false);
+	}
+	mutex_unlock(&ctx->lock);
+	if (next_ms > 0)
+		mod_delayed_work(system_wq, &ctx->idle_work,
+				 msecs_to_jiffies(next_ms));
+}
+
+static void ana38407_idle_work(struct work_struct *work)
+{
+	ana38407_evaluate(container_of(to_delayed_work(work), struct ana38407,
+				       idle_work));
+}
+
+/* Activity: act at once, from the high-priority queue. */
+static void ana38407_active_work(struct work_struct *work)
+{
+	ana38407_evaluate(container_of(work, struct ana38407, active_work));
 }
 
 static void ana38407_idle_reschedule(void)
@@ -292,48 +578,154 @@ static void ana38407_idle_reschedule(void)
 	struct ana38407 *ctx = READ_ONCE(ana38407_idle_panel);
 
 	if (ctx)
-		mod_delayed_work(system_wq, &ctx->idle_work,
-				 msecs_to_jiffies(ANA38407_IDLE_DELAY_MS));
+		queue_work(system_highpri_wq, &ctx->active_work);
 }
 
-/* The DPU's kickoff hook: content moves, so leave frame skip at once. */
-static void ana38407_frame_activity(void)
+static void ana38407_activity(struct ana38407 *ctx, bool act_now)
+{
+	unsigned int delay = clamp(READ_ONCE(idle_delay_ms), 100U, 60000U);
+
+	if (act_now)
+		queue_work(system_highpri_wq, &ctx->active_work);
+	mod_delayed_work(system_wq, &ctx->idle_work, msecs_to_jiffies(delay + 1));
+}
+
+/*
+ * The DPU's kickoff hook, for every frame.  @vrr is the CRTC's VRR_ENABLED.
+ * Must not sleep.
+ */
+static void ana38407_frame_kickoff(bool vrr)
 {
 	struct ana38407 *ctx = READ_ONCE(ana38407_idle_panel);
-	unsigned int hz = READ_ONCE(idle_refresh);
+	ktime_t now = ktime_get();
+	bool act_now = false;
+	unsigned long flags;
+	s64 interval_us;
+	u8 mode;
 
 	if (!ctx)
 		return;
-	if (READ_ONCE(ctx->vrr_mode))
-		queue_work(system_highpri_wq, &ctx->active_work);
-	if (hz == 60 || hz == 30)
-		mod_delayed_work(system_wq, &ctx->idle_work,
-				 msecs_to_jiffies(ANA38407_IDLE_DELAY_MS));
+
+	mode = READ_ONCE(ctx->vrr_mode);
+	spin_lock_irqsave(&ctx->stat_lock, flags);
+	interval_us = ktime_us_delta(now, ctx->last_kick);
+	ctx->last_kick = now;
+	ctx->last_activity = now;
+
+	if (!vrr || !READ_ONCE(follow_vrr)) {
+		ctx->vrr_follow = ANA38407_VRR_AUTO;
+		ctx->vrr_count = 0;
+	} else if (ctx->vrr_follow != ANA38407_VRR_AUTO &&
+		   ktime_after(now, ctx->vrr_follow_until)) {
+		/* Measure the cadence again, at 120 Hz. */
+		ctx->vrr_follow = ANA38407_VRR_AUTO;
+		ctx->vrr_count = 0;
+	} else if (ctx->vrr_follow == ANA38407_VRR_AUTO &&
+		   mode == ANA38407_VRR_120HS) {
+		if (interval_us <= 0 || interval_us > 200 * USEC_PER_MSEC) {
+			ctx->vrr_count = 0;
+		} else {
+			memmove(ctx->vrr_interval, ctx->vrr_interval + 1,
+				sizeof(ctx->vrr_interval) - sizeof(ctx->vrr_interval[0]));
+			ctx->vrr_interval[ANA38407_VRR_SAMPLES - 1] = interval_us;
+			if (++ctx->vrr_count >= ANA38407_VRR_SAMPLES) {
+				u8 fit = ana38407_vrr_cadence(ctx->vrr_interval,
+							      ANA38407_VRR_SAMPLES);
+
+				ctx->vrr_count = 0;
+				if (fit != ANA38407_VRR_120HS) {
+					ctx->vrr_follow = fit;
+					ctx->vrr_follow_until =
+						ktime_add_ms(now, ANA38407_VRR_HOLD_MS);
+					act_now = true;
+				}
+			}
+		}
+	}
+	if (ctx->vrr_follow == ANA38407_VRR_AUTO && mode != ANA38407_VRR_120HS)
+		act_now = true;
+	spin_unlock_irqrestore(&ctx->stat_lock, flags);
+
+	ana38407_activity(ctx, act_now);
 }
 
-static void ana38407_active_work(struct work_struct *work)
+/*
+ * Touch, pen, keys and pointer: back to 120 Hz before the frame they cause
+ * reaches the DPU.  Called with the input device's event lock held.
+ */
+static void ana38407_input_event(struct input_handle *handle, unsigned int type,
+				 unsigned int code, int value)
 {
-	struct ana38407 *ctx = container_of(work, struct ana38407, active_work);
+	struct ana38407 *ctx = handle->handler->private;
+	unsigned long flags;
 
-	mutex_lock(&ctx->lock);
-	if (ctx->enabled && ctx->vrr_mode)
-		ana38407_write_vrr_locked(ctx, ANA38407_VRR_120HS);
-	mutex_unlock(&ctx->lock);
+	if (!READ_ONCE(input_boost) || type == EV_SYN || type == EV_MSC)
+		return;
+
+	spin_lock_irqsave(&ctx->stat_lock, flags);
+	ctx->last_activity = ktime_get();
+	ctx->vrr_follow = ANA38407_VRR_AUTO;
+	ctx->vrr_count = 0;
+	spin_unlock_irqrestore(&ctx->stat_lock, flags);
+
+	ana38407_activity(ctx, READ_ONCE(ctx->vrr_mode) != ANA38407_VRR_120HS);
 }
 
-static void ana38407_idle_work(struct work_struct *work)
+static int ana38407_input_connect(struct input_handler *handler,
+				  struct input_dev *dev,
+				  const struct input_device_id *id)
 {
-	struct ana38407 *ctx = container_of(to_delayed_work(work),
-					    struct ana38407, idle_work);
-	u8 mode = ana38407_mode_for(READ_ONCE(idle_refresh));
+	struct input_handle *handle;
+	int ret;
 
-	mutex_lock(&ctx->lock);
-	/* Fingerprint HBM timing assumes 120 Hz. */
-	if (ctx->enabled && !ctx->fod_mode && !ctx->fod_circle &&
-	    ctx->vrr_mode != mode)
-		ana38407_write_vrr_locked(ctx, mode);
-	mutex_unlock(&ctx->lock);
+	handle = kzalloc(sizeof(*handle), GFP_KERNEL);
+	if (!handle)
+		return -ENOMEM;
+
+	handle->dev = dev;
+	handle->handler = handler;
+	handle->name = "ana38407-refresh";
+
+	ret = input_register_handle(handle);
+	if (ret)
+		goto err_free;
+	ret = input_open_device(handle);
+	if (ret)
+		goto err_unregister;
+	return 0;
+
+err_unregister:
+	input_unregister_handle(handle);
+err_free:
+	kfree(handle);
+	return ret;
 }
+
+static void ana38407_input_disconnect(struct input_handle *handle)
+{
+	input_close_device(handle);
+	input_unregister_handle(handle);
+	kfree(handle);
+}
+
+static const struct input_device_id ana38407_input_ids[] = {
+	{	/* touchscreens, pens, touchpads */
+		.flags = INPUT_DEVICE_ID_MATCH_EVBIT | INPUT_DEVICE_ID_MATCH_KEYBIT,
+		.evbit = { BIT_MASK(EV_KEY) | BIT_MASK(EV_ABS) },
+		.keybit = { [BIT_WORD(BTN_TOUCH)] = BIT_MASK(BTN_TOUCH) },
+	},
+	{	/* keyboards */
+		.flags = INPUT_DEVICE_ID_MATCH_EVBIT | INPUT_DEVICE_ID_MATCH_KEYBIT,
+		.evbit = { BIT_MASK(EV_KEY) },
+		.keybit = { [BIT_WORD(KEY_A)] = BIT_MASK(KEY_A) },
+	},
+	{	/* mice */
+		.flags = INPUT_DEVICE_ID_MATCH_EVBIT | INPUT_DEVICE_ID_MATCH_RELBIT,
+		.evbit = { BIT_MASK(EV_REL) },
+		.relbit = { BIT_MASK(REL_X) },
+	},
+	{ }
+};
 
 static int ana38407_write_fod_locked(struct ana38407 *ctx, bool enable)
 {
@@ -604,9 +996,9 @@ static int ana38407_on(struct ana38407 *ctx)
 	 */
 	mipi_dsi_msleep(&dsi_ctx, 100);
 
-	/* VRR_SETTING, last, as Samsung's power-on: the 120 Hz drive. */
+	/* VRR_SETTING, last, as Samsung's power-on: the 120 Hz drive, no GLUT offset. */
 	if (!dsi_ctx.accum_err)
-		dsi_ctx.accum_err = ana38407_write_vrr_locked(ctx, ANA38407_VRR_120HS);
+		dsi_ctx.accum_err = ana38407_write_mode_locked(ctx, ANA38407_VRR_120HS, true);
 
 	return dsi_ctx.accum_err;
 }
@@ -636,6 +1028,14 @@ static int ana38407_enable(struct drm_panel *panel)
 
 out_unlock:
 	mutex_unlock(&ctx->lock);
+	if (!ret) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&ctx->stat_lock, flags);
+		ctx->last_activity = ktime_get();
+		spin_unlock_irqrestore(&ctx->stat_lock, flags);
+		ana38407_activity(ctx, false);
+	}
 	return ret;
 }
 
@@ -727,6 +1127,7 @@ static int ana38407_unprepare(struct drm_panel *panel)
 	ctx->enabled = false;
 	ctx->prepared = false;
 	ctx->vrr_mode = ANA38407_VRR_120HS;	/* the reset puts the DDIC back to its defaults */
+	ctx->glut_row = -1;
 	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
 	regulator_bulk_disable(ARRAY_SIZE(ana38407_supplies), ctx->supplies);
 
@@ -805,8 +1206,12 @@ static int ana38407_bl_update(struct backlight_device *bl)
 
 	mutex_lock(&ctx->lock);
 	ctx->user_brightness = brightness;
-	if (ctx->prepared && !ctx->fod_mode)
+	if (ctx->prepared && !ctx->fod_mode) {
+		/* As BRIGHTNESS_SETTING: the new level's GLUT row, then 0x51. */
+		if (ctx->enabled && ana38407_vrr[ctx->vrr_mode].hs60)
+			ana38407_write_mode_locked(ctx, ctx->vrr_mode, false);
 		ret = ana38407_write_brightness_locked(ctx, brightness);
+	}
 	mutex_unlock(&ctx->lock);
 
 	return ret;
@@ -869,8 +1274,8 @@ static ssize_t fod_mode_store(struct device *dev,
 
 	if (enable) {
 		/* Samsung's HBM and the 35 ms settle assume the 120 Hz drive. */
-		if (ctx->vrr_mode)
-			ana38407_write_vrr_locked(ctx, ANA38407_VRR_120HS);
+		if (ctx->vrr_mode || ctx->glut_row >= 0)
+			ana38407_write_mode_locked(ctx, ANA38407_VRR_120HS, false);
 		ret = ana38407_write_fod_locked(ctx, true);
 		if (ret) {
 			/* A failed sequence may have raised HBM; restore normal mode. */
@@ -1090,6 +1495,9 @@ static int ana38407_probe(struct mipi_dsi_device *dsi)
 	INIT_DELAYED_WORK(&ctx->fod_watchdog, ana38407_fod_watchdog_work);
 	INIT_DELAYED_WORK(&ctx->idle_work, ana38407_idle_work);
 	INIT_WORK(&ctx->active_work, ana38407_active_work);
+	spin_lock_init(&ctx->stat_lock);
+	ctx->vrr_follow = ANA38407_VRR_AUTO;
+	ctx->glut_row = -1;
 	ctx->user_brightness = ANA38407_DEFAULT_BRIGHTNESS;
 
 	dsi->lanes = 4;
@@ -1114,6 +1522,9 @@ static int ana38407_probe(struct mipi_dsi_device *dsi)
 	ana38407_dsc_config(ctx);
 	dsi->dsc = &ctx->dsc;
 
+	/* Before the DSI host binds and creates the connector. */
+	WRITE_ONCE(msm_dsi_panel_vrr_capable, true);
+
 	ret = mipi_dsi_attach(dsi);
 	if (ret < 0) {
 		drm_panel_remove(&ctx->panel);
@@ -1123,7 +1534,22 @@ static int ana38407_probe(struct mipi_dsi_device *dsi)
 	}
 
 	WRITE_ONCE(ana38407_idle_panel, ctx);
-	WRITE_ONCE(dpu_frame_activity_hook, ana38407_frame_activity);
+	WRITE_ONCE(dpu_frame_vrr_hook, ana38407_frame_kickoff);
+
+	ctx->input_handler = (struct input_handler) {
+		.event = ana38407_input_event,
+		.connect = ana38407_input_connect,
+		.disconnect = ana38407_input_disconnect,
+		.name = "ana38407-refresh",
+		.id_table = ana38407_input_ids,
+		.private = ctx,
+	};
+	ret = input_register_handler(&ctx->input_handler);
+	if (ret)
+		dev_warn(dev, "no input boost: %d
+", ret);
+	else
+		ctx->input_registered = true;
 
 	return 0;
 }
@@ -1133,7 +1559,9 @@ static void ana38407_remove(struct mipi_dsi_device *dsi)
 	struct ana38407 *ctx = mipi_dsi_get_drvdata(dsi);
 	int ret;
 
-	WRITE_ONCE(dpu_frame_activity_hook, NULL);
+	if (ctx->input_registered)
+		input_unregister_handler(&ctx->input_handler);
+	WRITE_ONCE(dpu_frame_vrr_hook, NULL);
 	WRITE_ONCE(ana38407_idle_panel, NULL);
 	cancel_delayed_work_sync(&ctx->idle_work);
 	cancel_work_sync(&ctx->active_work);

@@ -265,6 +265,9 @@ apply_unless 'dpu_crtc_needs_dspp' \
 apply_unless 'dpu_frame_activity_hook' \
 	drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c \
 	msm-dpu-frame-activity-hook.patch
+apply_unless 'dpu_frame_vrr_hook' \
+	drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c \
+	msm-dpu-vrr-hint.patch
 apply_unless 'adopt_retained_source_ufp' \
 	include/linux/usb/tcpm.h tcpm-adopt-retained-source-ufp-role.patch
 apply_unless 'consume_retained_sink_dfp' \
@@ -405,6 +408,8 @@ panel_dir=$kernel_tree/drivers/gpu/drm/panel
 if [ "$fingerprint_panel" = 1 ]; then
 	install -m 0644 "$drv/panel-samsung-ana38407.c" \
 		"$panel_dir/panel-samsung-ana38407.c"
+	install -m 0644 "$drv/panel-samsung-ana38407-glut.h" \
+		"$panel_dir/panel-samsung-ana38407-glut.h"
 else
 	git -C "$repo" show \
 		"$fingerprint_baseline:kernel/drivers/panel-samsung-ana38407.c" \
