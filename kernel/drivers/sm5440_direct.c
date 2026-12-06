@@ -210,6 +210,8 @@ struct sm5440_direct {
 	struct delayed_work work;
 	int target_mv;
 	int target_ma;
+	/* The selected PPS APDO's current limit; 0 when unknown. */
+	int pps_max_ma;
 	unsigned int pps_ticks;
 	bool active;
 };
@@ -288,15 +290,32 @@ static int sm5440_psy_set(struct power_supply *psy,
 	return power_supply_set_property(psy, prop, &val);
 }
 
-static int sm5440_request_pps(struct sm5440_direct *sm, int mv, int ma)
+static int sm5440_request_pps(struct sm5440_direct *sm, int mv, int *ma)
 {
-	int ret;
+	int limit, ret;
 
 	ret = sm5440_psy_set(sm->tcpm, POWER_SUPPLY_PROP_ONLINE, 2);
 	if (ret)
 		return ret;
+
+	/*
+	 * The operating current has to fit the APDO TCPM selected.  Sources
+	 * cap their programmable profiles (3 A is the norm for 45 W-class
+	 * adapters and for any lead without an e-marker), and a Request above
+	 * the cap is refused as invalid: the tablet then retried and was
+	 * refused every 30 s.  Ask for the lower of the two, and keep the cap
+	 * for every refresh (jstockdale's fix, extended to the refresh path).
+	 */
+	limit = sm5440_psy_get(sm->tcpm, POWER_SUPPLY_PROP_CURRENT_MAX);
+	sm->pps_max_ma = limit > 0 ? limit / 1000 : 0;
+	if (sm->pps_max_ma && sm->pps_max_ma < *ma) {
+		dev_info(sm->dev, "PPS source allows %d mA; clamping the %d mA request\n",
+			 sm->pps_max_ma, *ma);
+		*ma = sm->pps_max_ma;
+	}
+
 	ret = sm5440_psy_set(sm->tcpm, POWER_SUPPLY_PROP_CURRENT_NOW,
-			      ma * 1000);
+			      *ma * 1000);
 	if (ret)
 		goto fixed;
 	ret = sm5440_psy_set(sm->tcpm, POWER_SUPPLY_PROP_VOLTAGE_NOW,
@@ -440,7 +459,7 @@ static int sm5440_start(struct sm5440_direct *sm)
 	if (ret)
 		goto restore;
 
-	ret = sm5440_request_pps(sm, target_mv, target_ma);
+	ret = sm5440_request_pps(sm, target_mv, &target_ma);
 	if (ret)
 		goto restore;
 
@@ -505,7 +524,17 @@ restore:
 
 static bool sm5440_eligible(struct sm5440_direct *sm)
 {
-	int capacity, online, temp, voltage;
+	int capacity, online, temp, voltage, usb_type;
+
+	/*
+	 * Only a source that advertised a PPS APDO can feed the pump.  Trying
+	 * anything else (a fixed-PD laptop charger, a BC1.2 adapter, a PC port)
+	 * opened the SM5714's Q4 and soft-reset this chip every 30 s for the
+	 * whole charge, only to fail with -EOPNOTSUPP (jstockdale's f5fb13f61).
+	 */
+	usb_type = sm5440_psy_get(sm->tcpm, POWER_SUPPLY_PROP_USB_TYPE);
+	if (usb_type != POWER_SUPPLY_USB_TYPE_PD_PPS)
+		return false;
 
 	online = sm5440_psy_get(sm->tcpm, POWER_SUPPLY_PROP_ONLINE);
 	capacity = sm5714_battery_get_raw_capacity();
@@ -599,6 +628,8 @@ static void sm5440_work(struct work_struct *work)
 			 * session instead of only at the next start.
 			 */
 			sm->target_ma = sm5440_request_ma(sm->target_mv);
+			if (sm->pps_max_ma)
+				sm->target_ma = min(sm->target_ma, sm->pps_max_ma);
 		}
 
 		ret = sm5440_refresh_pps(sm);

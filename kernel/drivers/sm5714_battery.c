@@ -45,6 +45,7 @@
 #define  SM5714_CHG_STATUS2_TOPOFF	BIT(5)
 #define SM5714_CHG_REG_CNTL1		0x13
 #define  SM5714_CHG_CNTL1_ENQ4FET	BIT(3)
+#define  SM5714_CHG_CNTL1_AICLEN_VBUS	BIT(6)
 #define SM5714_CHG_REG_CNTL2		0x14
 #define  SM5714_CHG_CNTL2_MODE_MASK	GENMASK(3, 0)
 #define  SM5714_CHG_CNTL2_CHARGING	0x05
@@ -61,6 +62,9 @@
  */
 #define  SM5714_CHG_BSTCNTL1_5V1	0x06
 #define  SM5714_CHG_BSTCNTL1_MA_SHIFT	6
+#define SM5714_CHG_REG_CHGCNTL11	0x46
+#define  SM5714_CHG_CHGCNTL11_AICL_MASK	GENMASK(7, 6)
+#define  SM5714_CHG_AICL_TH_4V5		(0x2 << 6)
 #define SM5714_CHG_REG_DEVICEID		0x50
 
 /* MUIC block (8-bit registers, at SM5714_MUIC_I2C_ADDR). */
@@ -371,7 +375,15 @@ static int sm5714_configure_charging(struct sm5714_battery *sm)
 		goto out_unlock;
 	}
 
-	if (typec_mv >= 5000 && typec_ma >= 500) {
+	/*
+	 * 5 V at 500 mA is what TCPM reports for a default-Rp source: Type-C
+	 * itself says nothing more.  A power-strip or wall charger advertising
+	 * only default current is still a BC1.2 dedicated port, which the MUIC
+	 * has classified; take its 1.8 A rather than 500 mA, which is less than
+	 * the tablet draws and never charged it.  Samsung's stock policy does
+	 * the same.  Anything Type-C or PD states above 500 mA is authoritative.
+	 */
+	if (typec_mv >= 5000 && typec_ma > 500) {
 		/*
 		 * Stock board data allows 3 A input, 3150 mA battery current and
 		 * 9 V on the switching charger.  The 15 W fixed-PD path uses
@@ -1126,6 +1138,13 @@ static void sm5714_poll_work(struct work_struct *work)
 
 	if (usb_type >= 0 && usb_type != sm->last_usb_type) {
 		sm->last_usb_type = usb_type;
+		/*
+		 * BC1.2 finishes about 0.7 s after TCPM set the Type-C default:
+		 * apply the dedicated or charging-downstream port's current now.
+		 */
+		if (online > 0 && !READ_ONCE(sm->direct_charging) &&
+		    READ_ONCE(sm->typec_ma) <= 500)
+			sm5714_configure_charging(sm);
 		power_supply_changed(sm->psy_usb);
 	}
 
@@ -1267,6 +1286,24 @@ static int sm5714_probe(struct i2c_client *client)
 	/* Design capacity is board data; absent monitored-battery, skip it. */
 	if (power_supply_get_battery_info(sm->psy_bat, &sm->info))
 		sm->info = NULL;
+
+	/*
+	 * Input-voltage regulation (AICL) at 4.5 V, as Samsung's
+	 * sm5714_chg_init(): when a charger cannot supply the input limit, the
+	 * charger lowers its own input current instead of letting VBUS collapse.
+	 * Without it a weak or long-cabled source sags below VBUS_POK under the
+	 * first 3 A draw, Type-C sees "VBUS off" and the port gives up.
+	 */
+	ret = sm5714_chg_update_bits(sm, SM5714_CHG_REG_CHGCNTL11,
+				     SM5714_CHG_CHGCNTL11_AICL_MASK,
+				     SM5714_CHG_AICL_TH_4V5);
+	if (!ret)
+		ret = sm5714_chg_update_bits(sm, SM5714_CHG_REG_CNTL1,
+					     SM5714_CHG_CNTL1_AICLEN_VBUS,
+					     SM5714_CHG_CNTL1_AICLEN_VBUS);
+	if (ret)
+		dev_warn(dev, "cannot enable input-voltage regulation: %d\n", ret);
+	ret = 0;
 
 	sm->last_status = sm5714_get_status(sm);
 	if (sm5714_get_capacity(sm, &sm->last_capacity))

@@ -25,6 +25,7 @@
 #define SM5714_REG_INT1			0x01
 #define SM5714_REG_MASK1		0x06
 #define SM5714_REG_STATUS1		0x0b
+#define SM5714_REG_STATUS2		0x0c
 #define  SM5714_INT1_VBUS_POK		BIT(0)
 #define  SM5714_INT1_ATTACH		BIT(3)
 #define  SM5714_INT1_DETACH		BIT(4)
@@ -120,6 +121,8 @@ struct sm5714_usbpd {
 	bool retained_dock_reset;
 	bool irq_saw_attach;
 	bool watch_saw_attach;
+	bool tcpm_attached;
+	unsigned int watch_stuck;
 	bool irq_wake_enabled;
 	bool suspended;
 	unsigned int negotiated_mv;
@@ -207,6 +210,29 @@ static void sm5714_usbpd_cc_watch_work(struct work_struct *work)
 	}
 	sm->watch_saw_attach = attached;
 
+	/*
+	 * The other way to get stuck, seen with a 100 W laptop charger: TCPM
+	 * tore the attachment down (a VBUS dip under the first 3 A draw) and
+	 * went back to toggling, while the charger stayed plugged in.  The chip
+	 * raises no new ATTACH for a partner that never left, so the interrupt
+	 * path above stays quiet and the port sat unattached for 19 minutes.
+	 * If the hardware shows a partner on two samples in a row while TCPM
+	 * believes the port is empty, tell TCPM again; then back off.
+	 */
+	if (attached && !READ_ONCE(sm->tcpm_attached)) {
+		if (++sm->watch_stuck == 2) {
+			dev_info(sm->dev,
+				 "CC status 0x%02x but TCPM unattached; resyncing\n",
+				 cc);
+			tcpm_cc_change(sm->port);
+			tcpm_vbus_change(sm->port);
+		} else if (sm->watch_stuck >= 8) {
+			sm->watch_stuck = 0;  /* try again about 30 s later */
+		}
+	} else {
+		sm->watch_stuck = 0;
+	}
+
 again:
 	if (!READ_ONCE(sm->suspended))
 		queue_delayed_work(system_dfl_wq, &sm->cc_watch_work,
@@ -282,7 +308,7 @@ out:
 static int sm5714_usbpd_get_vbus(struct tcpc_dev *tcpc)
 {
 	struct sm5714_usbpd *sm = tcpc_to_sm5714(tcpc);
-	unsigned int status;
+	unsigned int status, status2, cc;
 	int ret;
 
 	ret = regmap_read(sm->regmap, SM5714_REG_STATUS1, &status);
@@ -295,8 +321,24 @@ static int sm5714_usbpd_get_vbus(struct tcpc_dev *tcpc)
 	 * in that state makes TCPM tear a valid source attachment down after
 	 * tSrcTurnOn (480 ms), before a bus-powered hub can enumerate.
 	 */
-	return !!(status & SM5714_INT1_VBUS_POK) ||
-	       sm5714_battery_is_otg_active();
+	if ((status & SM5714_INT1_VBUS_POK) || sm5714_battery_is_otg_active())
+		return 1;
+
+	/*
+	 * A charger that sags under the first 3 A draw drops VBUS_POK for a
+	 * moment although it is still connected; TCPM then treats it as an
+	 * unplug and resets the port.  Samsung only ends a sink attachment on a
+	 * CC detach or on VBUS reaching 0 V, so do the same: while CC still
+	 * shows a source and VBUS has not fallen to 0 V, it is a dip.
+	 */
+	ret = regmap_read(sm->regmap, SM5714_REG_STATUS2, &status2);
+	if (ret)
+		return 0;
+	ret = regmap_read(sm->regmap, SM5714_REG_CC_STATUS, &cc);
+	if (ret)
+		return 0;
+	return (cc & SM5714_CC_ATTACH_MASK) == SM5714_CC_ATTACH_SOURCE &&
+	       !(status2 & SM5714_INT2_VBUS_0V);
 }
 
 static enum typec_cc_status sm5714_usbpd_rp_status(unsigned int cc)
@@ -647,6 +689,7 @@ static int sm5714_usbpd_set_roles(struct tcpc_dev *tcpc, bool attached,
 	unsigned int val;
 	int ret;
 
+	WRITE_ONCE(sm->tcpm_attached, attached);
 	ret = regmap_read(sm->regmap, SM5714_REG_PD_CNTL2, &val);
 	if (ret)
 		return ret;

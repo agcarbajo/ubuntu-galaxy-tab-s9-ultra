@@ -34,6 +34,12 @@
  * desktop's slider sweep the panel from dark to bright twice.
  */
 #define ANA38407_MAX_BRIGHTNESS		0x07ff
+/*
+ * Where the panel starts until systemd-backlight restores the saved level.
+ * Starting at maximum blinded the first boot after an install or upgrade,
+ * when no level is saved yet.
+ */
+#define ANA38407_DEFAULT_BRIGHTNESS	0x0400
 /* One UI enrollment reports HBM platform level 385. Samsung's HBM table
  * maps that to WRDISBV 1623 (634 cd/m2), not 2047 (900 cd/m2). Normal mode
  * also uses 2047, but with a different luminance table (420 cd/m2).
@@ -59,6 +65,24 @@ static const u8 ana38407_expected_id[3] = { 0x80, 0x00, 0x04 };
  * the panel for a fix that does not work at this level.
  */
 
+/*
+ * Idle refresh, as Android does on this panel: while the screen is static the
+ * DDIC keeps its 120 Hz drive but repeats frames ("PHS" frame skip), which is
+ * what saves the panel's power; a new frame puts it back to 120 at once.  The
+ * stock data (GTS9U_ANA38407_AMSA46AS02 VRR_SETTING) also has 24 and 10 Hz;
+ * those leave a TE period close to the DPU's 84 ms kickoff timeout, so they
+ * are not offered.  120 turns it off.
+ */
+static unsigned int idle_refresh = 120;
+module_param(idle_refresh, uint, 0644);
+MODULE_PARM_DESC(idle_refresh,
+		 "refresh (Hz) after 1 s without new frames: 120 (off), 60 or 30");
+
+#define ANA38407_IDLE_DELAY_MS	1000
+
+/* Set by the panel at probe, called by the DPU at every frame kickoff. */
+extern void (*dpu_frame_activity_hook)(void);
+
 struct ana38407 {
 	struct drm_panel panel;
 	struct mipi_dsi_device *dsi;
@@ -68,6 +92,10 @@ struct ana38407 {
 	/* Serializes panel lifetime, normal brightness and optical FOD state. */
 	struct mutex lock;
 	struct delayed_work fod_watchdog;
+	struct delayed_work idle_work;
+	struct work_struct active_work;
+	/* The frame-skip value the DDIC holds (DD register); 0 is 120 Hz. */
+	u8 vrr_skip;
 	u16 user_brightness;
 	bool prepared;
 	bool enabled;
@@ -153,6 +181,87 @@ static int ana38407_write_brightness_locked(struct ana38407 *ctx, u16 brightness
 	ctx->dsi->mode_flags = mode_flags;
 
 	return ret;
+}
+
+static u8 ana38407_skip_for(unsigned int hz)
+{
+	switch (hz) {
+	case 60:
+		return 0x01;	/* 60PHS */
+	case 30:
+		return 0x03;	/* 30PHS */
+	default:
+		return 0x00;	/* 120HS */
+	}
+}
+
+/*
+ * VRR_SETTING from Samsung's panel data for the 120 Hz drive ("60 00") with
+ * a frame-skip value; the revision C and later branch (this panel reports
+ * 80 00 04, revision D) also writes B9 80 00 00 00.  Gamma needs no change:
+ * only the 60/30 HS drive modes load a GLUT offset, PHS modes keep zeros.
+ */
+static int ana38407_write_vrr_locked(struct ana38407 *ctx, u8 skip)
+{
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+	unsigned long mode_flags = ctx->dsi->mode_flags;
+
+	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf1, 0x5a, 0x5a);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x60, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x13, 0xdd);
+	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0xdd, skip);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x10, 0xb9);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb9, 0x80, 0x00, 0x00, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf1, 0xa5, 0xa5);
+	ctx->dsi->mode_flags = mode_flags;
+	if (!dsi_ctx.accum_err)
+		ctx->vrr_skip = skip;
+
+	return dsi_ctx.accum_err;
+}
+
+static struct ana38407 *ana38407_idle_panel;
+
+/* The DPU's kickoff hook: content moves, so leave frame skip at once. */
+static void ana38407_frame_activity(void)
+{
+	struct ana38407 *ctx = READ_ONCE(ana38407_idle_panel);
+	unsigned int hz = READ_ONCE(idle_refresh);
+
+	if (!ctx)
+		return;
+	if (READ_ONCE(ctx->vrr_skip))
+		queue_work(system_highpri_wq, &ctx->active_work);
+	if (hz == 60 || hz == 30)
+		mod_delayed_work(system_wq, &ctx->idle_work,
+				 msecs_to_jiffies(ANA38407_IDLE_DELAY_MS));
+}
+
+static void ana38407_active_work(struct work_struct *work)
+{
+	struct ana38407 *ctx = container_of(work, struct ana38407, active_work);
+
+	mutex_lock(&ctx->lock);
+	if (ctx->enabled && ctx->vrr_skip)
+		ana38407_write_vrr_locked(ctx, 0x00);
+	mutex_unlock(&ctx->lock);
+}
+
+static void ana38407_idle_work(struct work_struct *work)
+{
+	struct ana38407 *ctx = container_of(to_delayed_work(work),
+					    struct ana38407, idle_work);
+	u8 skip = ana38407_skip_for(READ_ONCE(idle_refresh));
+
+	mutex_lock(&ctx->lock);
+	/* Fingerprint HBM timing assumes 120 Hz. */
+	if (ctx->enabled && !ctx->fod_mode && !ctx->fod_circle &&
+	    ctx->vrr_skip != skip)
+		ana38407_write_vrr_locked(ctx, skip);
+	mutex_unlock(&ctx->lock);
 }
 
 static int ana38407_write_fod_locked(struct ana38407 *ctx, bool enable)
@@ -424,6 +533,10 @@ static int ana38407_on(struct ana38407 *ctx)
 	 */
 	mipi_dsi_msleep(&dsi_ctx, 100);
 
+	/* VRR_SETTING, last, as Samsung's power-on: the 120 Hz drive. */
+	if (!dsi_ctx.accum_err)
+		dsi_ctx.accum_err = ana38407_write_vrr_locked(ctx, 0x00);
+
 	return dsi_ctx.accum_err;
 }
 
@@ -475,6 +588,8 @@ static int ana38407_disable(struct drm_panel *panel)
 out_unlock:
 	mutex_unlock(&ctx->lock);
 	cancel_delayed_work_sync(&ctx->fod_watchdog);
+	cancel_delayed_work_sync(&ctx->idle_work);
+	cancel_work_sync(&ctx->active_work);
 
 	return ret ?: cleanup_ret;
 }
@@ -540,6 +655,7 @@ static int ana38407_unprepare(struct drm_panel *panel)
 	ret = ana38407_sleep_in(ctx);
 	ctx->enabled = false;
 	ctx->prepared = false;
+	ctx->vrr_skip = 0;	/* the reset puts the DDIC back to its defaults */
 	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
 	regulator_bulk_disable(ARRAY_SIZE(ana38407_supplies), ctx->supplies);
 
@@ -681,6 +797,9 @@ static ssize_t fod_mode_store(struct device *dev,
 	}
 
 	if (enable) {
+		/* Samsung's HBM and the 35 ms settle assume the 120 Hz drive. */
+		if (ctx->vrr_skip)
+			ana38407_write_vrr_locked(ctx, 0x00);
 		ret = ana38407_write_fod_locked(ctx, true);
 		if (ret) {
 			/* A failed sequence may have raised HBM; restore normal mode. */
@@ -807,7 +926,7 @@ static struct backlight_device *ana38407_create_backlight(struct ana38407 *ctx)
 	struct device *dev = &ctx->dsi->dev;
 	const struct backlight_properties props = {
 		.type = BACKLIGHT_RAW,
-		.brightness = ANA38407_MAX_BRIGHTNESS,
+		.brightness = ANA38407_DEFAULT_BRIGHTNESS,
 		.max_brightness = ANA38407_MAX_BRIGHTNESS,
 	};
 
@@ -898,7 +1017,9 @@ static int ana38407_probe(struct mipi_dsi_device *dsi)
 	mipi_dsi_set_drvdata(dsi, ctx);
 	mutex_init(&ctx->lock);
 	INIT_DELAYED_WORK(&ctx->fod_watchdog, ana38407_fod_watchdog_work);
-	ctx->user_brightness = ANA38407_MAX_BRIGHTNESS;
+	INIT_DELAYED_WORK(&ctx->idle_work, ana38407_idle_work);
+	INIT_WORK(&ctx->active_work, ana38407_active_work);
+	ctx->user_brightness = ANA38407_DEFAULT_BRIGHTNESS;
 
 	dsi->lanes = 4;
 	dsi->format = MIPI_DSI_FMT_RGB888;
@@ -930,6 +1051,9 @@ static int ana38407_probe(struct mipi_dsi_device *dsi)
 		return dev_err_probe(dev, ret, "failed to attach to DSI host\n");
 	}
 
+	WRITE_ONCE(ana38407_idle_panel, ctx);
+	WRITE_ONCE(dpu_frame_activity_hook, ana38407_frame_activity);
+
 	return 0;
 }
 
@@ -938,6 +1062,10 @@ static void ana38407_remove(struct mipi_dsi_device *dsi)
 	struct ana38407 *ctx = mipi_dsi_get_drvdata(dsi);
 	int ret;
 
+	WRITE_ONCE(dpu_frame_activity_hook, NULL);
+	WRITE_ONCE(ana38407_idle_panel, NULL);
+	cancel_delayed_work_sync(&ctx->idle_work);
+	cancel_work_sync(&ctx->active_work);
 	sysfs_remove_group(&ctx->panel.backlight->dev.kobj,
 			   &ana38407_bl_attr_group);
 	cancel_delayed_work_sync(&ctx->fod_watchdog);

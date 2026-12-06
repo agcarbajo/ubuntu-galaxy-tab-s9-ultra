@@ -1230,7 +1230,7 @@ new file mode 100644
 index 0000000000000000000000000000000000000000..82a0cbf55caf6fc4324d00f90371eb58a0f96929
 --- /dev/null
 +++ b/drivers/virt/gunyah/gunyah_vcpu.c
-@@ -0,0 +1,470 @@
+@@ -0,0 +1,471 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Copyright (c) 2022-2023 Qualcomm Innovation Center, Inc. All rights reserved.
@@ -1429,6 +1429,7 @@ index 0000000000000000000000000000000000000000..82a0cbf55caf6fc4324d00f90371eb58
 +		}
 +
 +		gh_error = gh_hypercall_vcpu_run(vcpu->rsc->capid, state_data, &vcpu_run_resp);
++		memset(state_data, 0, sizeof(state_data));
 +		if (gh_error == GH_ERROR_OK) {
 +			switch (vcpu_run_resp.state) {
 +			case GH_VCPU_STATE_READY:
@@ -4227,7 +4228,7 @@ index 0000000000000000000000000000000000000000..f7ddfd82910ac584d6b660cc72039146
 +		account_locked_vm(ghvm->mm, mapping->npages, false);
 +	}
 +
-+	kfree(mapping->pages);
++	kvfree(mapping->pages);
 +	kfree(mapping->parcel.acl_entries);
 +	kfree(mapping->parcel.mem_entries);
 +
@@ -4321,7 +4322,7 @@ index 0000000000000000000000000000000000000000..f7ddfd82910ac584d6b660cc72039146
 +	if (ret)
 +		goto free_mapping;
 +
-+	mapping->pages = kcalloc(mapping->npages, sizeof(*mapping->pages), GFP_KERNEL_ACCOUNT);
++	mapping->pages = kvcalloc(mapping->npages, sizeof(*mapping->pages), GFP_KERNEL_ACCOUNT);
 +	if (!mapping->pages) {
 +		ret = -ENOMEM;
 +		mapping->npages = 0; /* update npages for reclaim */
@@ -4421,7 +4422,7 @@ index 0000000000000000000000000000000000000000..f7ddfd82910ac584d6b660cc72039146
 +unpin_pages:
 +	unpin_user_pages(mapping->pages, pinned);
 +free_pages:
-+	kfree(mapping->pages);
++	kvfree(mapping->pages);
 +unlock_pages:
 +	account_locked_vm(ghvm->mm, mapping->npages, false);
 +free_mapping:

@@ -1,0 +1,5 @@
+# Ubuntu GTS9U: the login screen must not run automatic brightness.
+# It adds +0.167 to the restored level on every boot (relative ALS
+# normalisation), and the user session then adopts that as its slider.
+[org/gnome/settings-daemon/plugins/power]
+ambient-enabled=false

@@ -262,6 +262,9 @@ fi
 apply_unless 'dpu_crtc_needs_dspp' \
 	drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c \
 	msm-dpu-reassign-resources-with-encoder.patch
+apply_unless 'dpu_frame_activity_hook' \
+	drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c \
+	msm-dpu-frame-activity-hook.patch
 apply_unless 'adopt_retained_source_ufp' \
 	include/linux/usb/tcpm.h tcpm-adopt-retained-source-ufp-role.patch
 apply_unless 'consume_retained_sink_dfp' \

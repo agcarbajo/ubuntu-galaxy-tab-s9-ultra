@@ -1,0 +1,32 @@
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c	2026-12-06 05:00:17.367359660 +0100
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c	2026-12-06 05:00:17.396693645 +0100
+@@ -36,6 +36,15 @@
+ #include "dpu_core_irq.h"
+ #include "disp/msm_disp_snapshot.h"
+ 
++/*
++ * Called at every frame kickoff once a panel driver sets it.  The Tab S9
++ * Ultra's ANA38407 command-mode panel drops to its frame-skip refresh while
++ * the screen is static (as Android does) and must know at once when content
++ * moves again.  Panel and DPU are both built in; one panel per board.
++ */
++void (*dpu_frame_activity_hook)(void);
++EXPORT_SYMBOL_GPL(dpu_frame_activity_hook);
++
+ #define DPU_DEBUG_ENC(e, fmt, ...) DRM_DEBUG_ATOMIC("enc%d " fmt,\
+ 		(e) ? (e)->base.base.id : -1, ##__VA_ARGS__)
+ 
+@@ -2162,6 +2171,13 @@
+ 
+ 	trace_dpu_enc_kickoff(DRMID(drm_enc));
+ 
++	{
++		void (*hook)(void) = READ_ONCE(dpu_frame_activity_hook);
++
++		if (hook)
++			hook();
++	}
++
+ 	/* All phys encs are ready to go, trigger the kickoff */
+ 	_dpu_encoder_kickoff_phys(dpu_enc);
+ 
