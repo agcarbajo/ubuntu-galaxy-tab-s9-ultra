@@ -1,7 +1,15 @@
 diff -ru a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
---- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c	2026-12-06 21:08:38.532813512 +0100
-+++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c	2026-12-06 21:08:38.552813516 +0100
-@@ -45,6 +45,14 @@
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c	2026-12-06 22:00:21.570025379 +0100
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c	2026-12-06 22:00:21.588359442 +0100
+@@ -17,6 +17,7 @@
+ #include <drm/drm_file.h>
+ #include <drm/drm_probe_helper.h>
+ #include <drm/drm_framebuffer.h>
++#include <drm/drm_vblank.h>
+ 
+ #include "msm_drv.h"
+ #include "dpu_kms.h"
+@@ -45,6 +46,45 @@
  void (*dpu_frame_activity_hook)(void);
  EXPORT_SYMBOL_GPL(dpu_frame_activity_hook);
  
@@ -13,16 +21,49 @@ diff -ru a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/dis
 +void (*dpu_frame_vrr_hook)(bool vrr_enabled);
 +EXPORT_SYMBOL_GPL(dpu_frame_vrr_hook);
 +
++/* The CRTC that drives the DSI panel, for dpu_wait_for_te(). */
++static struct drm_crtc *dpu_te_crtc;
++
++/*
++ * Wait for the panel's next TE (the command-mode vblank) so that a panel
++ * driver can send register changes that must land within one frame, such as
++ * a refresh-rate drive and its gamma offset.  Fails at once when the display
++ * is off.
++ */
++int dpu_wait_for_te(unsigned int timeout_ms)
++{
++	struct drm_crtc *crtc = READ_ONCE(dpu_te_crtc);
++	u64 count;
++	long left;
++	int ret;
++
++	if (!crtc)
++		return -ENODEV;
++	ret = drm_crtc_vblank_get(crtc);
++	if (ret)
++		return ret;
++	count = drm_crtc_vblank_count(crtc);
++	left = wait_event_timeout(*drm_crtc_vblank_waitqueue(crtc),
++				  drm_crtc_vblank_count(crtc) != count,
++				  msecs_to_jiffies(timeout_ms));
++	drm_crtc_vblank_put(crtc);
++
++	return left ? 0 : -ETIMEDOUT;
++}
++EXPORT_SYMBOL_GPL(dpu_wait_for_te);
++
  #define DPU_DEBUG_ENC(e, fmt, ...) DRM_DEBUG_ATOMIC("enc%d " fmt,\
  		(e) ? (e)->base.base.id : -1, ##__VA_ARGS__)
  
-@@ -2177,6 +2185,13 @@
+@@ -2177,6 +2217,15 @@
  		if (hook)
  			hook();
  	}
-+	{
++	/* Only the built-in DSI panel: not an external DisplayPort monitor. */
++	if (drm_enc->encoder_type == DRM_MODE_ENCODER_DSI) {
 +		void (*vrr_hook)(bool) = READ_ONCE(dpu_frame_vrr_hook);
 +
++		WRITE_ONCE(dpu_te_crtc, drm_enc->crtc);
 +		if (vrr_hook)
 +			vrr_hook(drm_enc->crtc && drm_enc->crtc->state &&
 +				 drm_enc->crtc->state->vrr_enabled);
@@ -31,8 +72,8 @@ diff -ru a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/dis
  	/* All phys encs are ready to go, trigger the kickoff */
  	_dpu_encoder_kickoff_phys(dpu_enc);
 diff -ru a/drivers/gpu/drm/msm/dsi/dsi_manager.c b/drivers/gpu/drm/msm/dsi/dsi_manager.c
---- a/drivers/gpu/drm/msm/dsi/dsi_manager.c	2026-12-06 21:08:38.536813513 +0100
-+++ b/drivers/gpu/drm/msm/dsi/dsi_manager.c	2026-12-06 21:08:38.552813516 +0100
+--- a/drivers/gpu/drm/msm/dsi/dsi_manager.c	2026-12-06 22:00:21.570025379 +0100
++++ b/drivers/gpu/drm/msm/dsi/dsi_manager.c	2026-12-06 22:00:21.588359442 +0100
 @@ -452,6 +452,15 @@
  	.mode_valid = dsi_mgr_bridge_mode_valid,
  };

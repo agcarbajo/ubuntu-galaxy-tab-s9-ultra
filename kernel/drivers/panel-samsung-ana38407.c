@@ -95,8 +95,9 @@ static const u8 ana38407_expected_id[3] = { 0x80, 0x00, 0x04 };
  *     pen, keyboard or mouse, puts the panel back to 120 Hz at once.  Input
  *     arrives before the frame it causes, so the first frame after a pause
  *     no longer waits for a slow TE.
- *   - Idle.  idle_delay_ms after the last activity the panel drops to 60 Hz,
- *     and after three times that to idle_refresh.
+ *   - Idle.  idle_delay_ms after the last activity the panel drops straight
+ *     to idle_refresh.  The change is sent right after a TE so that the
+ *     drive and its gamma offset take effect on the same frame.
  *   - GNOME's variable refresh rate.  Mutter sets the CRTC's VRR_ENABLED for
  *     a fullscreen surface when the user picked a variable refresh rate (the
  *     connector reports vrr_capable).  The cadence of those frames is then
@@ -166,7 +167,12 @@ MODULE_PARM_DESC(idle_drive,
 static unsigned int idle_delay_ms = 1000;
 module_param_cb(idle_delay_ms, &ana38407_uint_param_ops, &idle_delay_ms, 0644);
 MODULE_PARM_DESC(idle_delay_ms,
-		 "ms without frames or input before 60 Hz; idle_refresh after three times as long");
+		 "ms without frames or input before the panel drops to idle_refresh");
+
+static bool te_sync = true;
+module_param(te_sync, bool, 0644);
+MODULE_PARM_DESC(te_sync,
+		 "send refresh changes right after a TE, at high speed, so they land on one frame");
 
 static bool follow_vrr = true;
 module_param(follow_vrr, bool, 0644);
@@ -181,11 +187,11 @@ static u8 force_mode = ANA38407_VRR_AUTO;
 
 static int ana38407_force_set(const char *val, const struct kernel_param *kp)
 {
-	char name[8];
+	char buf[8], *name;
 	int i;
 
-	strscpy(name, val, sizeof(name));
-	strim(name);
+	strscpy(buf, val, sizeof(buf));
+	name = strim(buf);
 	if (!strcasecmp(name, "auto")) {
 		WRITE_ONCE(force_mode, ANA38407_VRR_AUTO);
 		ana38407_idle_reschedule();
@@ -234,6 +240,8 @@ MODULE_PARM_DESC(current_mode, "the mode the panel runs now");
 extern void (*dpu_frame_vrr_hook)(bool vrr_enabled);
 /* Read by the DSI connector at bind: report vrr_capable to userspace. */
 extern bool msm_dsi_panel_vrr_capable;
+/* Waits for the panel's next TE; fails at once when the display is off. */
+extern int dpu_wait_for_te(unsigned int timeout_ms);
 
 struct ana38407 {
 	struct drm_panel panel;
@@ -415,7 +423,18 @@ static int ana38407_write_mode_locked(struct ana38407 *ctx, u8 mode, bool force)
 	if (!glut && !vrr)
 		return 0;
 
-	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+	/*
+	 * A drive change and its gamma offset must reach the DDIC within one
+	 * frame: split across a frame boundary, the panel shows one frame with
+	 * the new offset on the old drive (or the reverse), a visible blink.  So
+	 * send them right after a TE, at high speed.
+	 */
+	if (vrr && ctx->enabled && READ_ONCE(te_sync)) {
+		dpu_wait_for_te(120);
+		ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	} else {
+		ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+	}
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xf1, 0x5a, 0x5a);
 	if (glut)
@@ -535,12 +554,7 @@ static u8 ana38407_target_locked(struct ana38407 *ctx, ktime_t now, s64 *next_ms
 		*next_ms = delay - idle_ms + 1;
 		return ANA38407_VRR_120HS;
 	}
-	if (hz >= 120)
-		return ANA38407_VRR_120HS;
-	if (hz < 60 && idle_ms < 3 * delay) {
-		*next_ms = 3 * delay - idle_ms + 1;
-		return ana38407_rate_mode(60);
-	}
+	/* Straight to the idle rate: each change of drive is one chance to blink. */
 	return ana38407_rate_mode(hz);
 }
 
