@@ -9261,3 +9261,190 @@ release's packages installed over it, as for every interim build since.
 What has been exercised on hardware is the update from Galaxy Companion, on
 one tablet. A clean installation of this ZIP from TWRP has not been tried.
 Nothing is published: no tag, no release, no reply on any issue.
+
+## 2026-12-06, night: charging, brightness, idle refresh, GTK, stability
+
+Work list left by the owner for the night, in their order. Branch
+`night/2026-12-06`. Everything below was built and installed on the
+development tablet as the interim 2.1.1; what the owner still has to confirm
+physically is said in each part.
+
+### Auto-brightness wobble
+
+Measured: GNOME's controller followed every small lux change (the ALS reports
+steps of a few lux under constant light), so the panel moved by one or two
+percent every few seconds. The hysteresis patch of 2.1.0 only filtered the
+target; it did not wait.
+
+Change: `ambient-target-hysteresis.patch` is replaced with a controller
+modelled on Android's `AutomaticBrightnessController`. Lux is filtered in
+log10 space by a fast (~2 s) and a slow (~10 s) average; the accepted
+("stable") level only moves when both leave a band around it (+20 % to
+brighten, −25 % to darken, and at least 5 lux, for the low-light steps and
+the panel's own light) and the fast one stays outside for 2 s (brighter) or
+4 s (darker). The target then ramps (30 %/s up, 15 %/s down) instead of
+stepping, at 0.30 of full scale per decade of lux; a slider move re-anchors
+the curve at what is on screen. gnome-settings-daemon
+`50.0-1ubuntu1+gts9u2`; the string `stable %.1f lux, reference` in
+`gsd-power` identifies it. `scripts/test-ambient-target-hysteresis.py`
+compiles the patched function against synthetic traces: a steady room with
+±8 % noise, a one-second flash and 1-lux steps in low light move nothing; a
+brighter and a darker room each give one monotonic ramp.
+
+Pending: the owner's eyes, in a room with stable light and with a lamp
+switched on and off.
+
+### Brightness at boot
+
+Measured: with auto-brightness off in the session, the panel still came up
+brighter than at shutdown. The greeter runs its own gsd-power with
+`ambient-enabled` true (GDM's default), and every boot it moved the
+backlight by about +0.167 before the user's session started.
+
+Change: `/usr/share/gdm/dconf/92-gts9u-power` sets `ambient-enabled=false`
+for the greeter; gdm3's trigger compiles it into the greeter's database.
+The panel's initial brightness in the kernel stays at 0x0400.
+
+### GTK artefacts
+
+Observed by the owner (two screenshots): a checkerboard of darker squares in
+`AdwSwitchRow` rows, after a resize, a page change or a scroll. Since GTK
+4.18 the name `gl` selects the NGL/GPU renderer; the owner's
+`~/.config/environment.d/90-gtk-renderer.conf` (`GSK_RENDERER=gl`, from the
+24.04 days, when `gl` was the old renderer that stayed clean) therefore now
+selected exactly the renderer that shows the fault.
+
+Change: the device package ships
+`/usr/lib/environment.d/60-gts9u-gsk-renderer.conf` with
+`GSK_RENDERER=cairo`. On the development tablet the owner's own override was
+renamed to `90-gtk-renderer.conf.disabled-20261206`; a user file always wins
+over the system one, so other users with such a file must remove it too.
+
+Not validated: the fault is intermittent and was not reproduced on purpose
+tonight. The owner must check it in daily use before it is called fixed.
+
+### Charging with weak and laptop chargers
+
+Measured on the tablet: with a plain 5 V charger the Type-C default
+(Rp 500 mA) overrode the BC1.2 detection, so a DCP that can give 1.8–2.1 A
+was used at 500 mA. With a 100 W laptop charger, the TCPM log shows the
+contract (5000 mV, 3000 mA) and 250 ms later "VBUS off" with CC still
+attached: the charger dips VBUS while renegotiating, the SM5714 reports VBUS
+0 V, TCPM detaches, and the port stayed unattached for 19 minutes.
+
+Changes (kernel, 9a95200):
+- `sm5714_battery`: the Type-C current only overrides BC1.2 above 500 mA, and
+  the poll work reconfigures when the USB type changes; AICL at 4.5 V is
+  enabled at probe, so a weak charger is loaded down to what it can give
+  instead of collapsing.
+- `sm5714_usbpd`: `get_vbus` reports VBUS present while CC is attached to a
+  source and the chip does not report 0 V; a watchdog resyncs TCPM when CC
+  stays attached but TCPM is unattached for two samples.
+- `sm5440_direct`: only a PPS contract is eligible for direct charging, and
+  the request is clamped to the PPS source's maximum current.
+
+Pending, morning test by the owner: the power strip charger should log
+"type 2 … 1800 mA input"; the 100 W charger should no longer log
+"USB-PD contract: 0 mV, 0 mA" after attaching.
+
+### Variable refresh rate
+
+The ANA38407 has no true VRR mode in its stock data, but Samsung's
+`VRR_SETTING` has a frame-skip ("PHS") drive: the DDIC keeps its 120 Hz
+timing and repeats frames. `panel-samsung-ana38407` gains an `idle_refresh`
+module parameter (120 off, 60, 30): one second after the last frame kickoff
+the panel drops to that skip value, and the next kickoff restores 120 Hz from
+a high-priority work item. The DPU calls the panel through a new exported
+hook, `dpu_frame_activity_hook`
+(`kernel/patches/msm-dpu-frame-activity-hook.patch`). The fingerprint HBM
+mode forces 120 Hz. 24 and 10 Hz are not offered: their TE period comes close
+to the DPU's kickoff timeout.
+
+Measured on 2.1.1, on the static login screen at backlight 102/2047: the
+battery current averaged over 20 s was 892–936 mA at 120, 880–892 at 60 and
+915–933 at 30. That is no difference within the noise. With the screen static
+the DPU took no interrupts at all: this command-mode panel refreshes from its
+own memory, so the only thing frame skip can save is the DDIC's scan, and
+here it is below what the gauge resolves. Whether the DDIC really switched
+was not observable; flicker was not looked at. So the default stays at 120
+(off). To try it: `echo 60 | sudo tee
+/sys/module/panel_samsung_ana38407/parameters/idle_refresh`.
+
+### Gunyah and the macOS VM
+
+The two upstream fixes the open Gunyah work needed are now in the port's
+patch: `state_data` is cleared after each `vcpu_run` (crosvm stopped with
+"Operation not supported" on the second MMIO read) and the page array of a
+large guest is `kvcalloc`'d (guests above about 2 GB could not be created).
+Acceleration itself stays blocked: this SM8550's Gunyah rejects an unsigned
+`VM_INIT` with error 6, for any guest.
+
+The macOS Ventura VM of September (QEMU `apple-vm`, TCG, with the Reims vGPU
+Metal→Vulkan path on Turnip) still runs on 26.04: both QEMU binaries resolve
+all their libraries. It now has a launcher, `run-macos.sh`, with a 1 GB
+translation cache, and a menu entry. Tonight it booted: QEMU at ~630 % CPU
+with eight vCPUs, the vGPU window presented its first guest frame after about
+four minutes, and the guest did not answer an ACPI power button within three
+minutes (still booting). It was paused, which drains the block layer, and
+quit; `qemu-img check` finds the overlay clean. That macOS reached its desktop
+was not seen: with the screen locked, Mutter refuses a screencast, and QEMU's
+own screendump only holds the vGPU's initial pattern. None of it is in this
+repository; it lives in the owner's home.
+
+### Freezes, stuck keys, power-offs and our own CPU use
+
+Stuck keys: the Book Cover is relayed by Galaxy Companion's hardware
+service. A key release that waited on its main loop behind a blocking D-Bus
+call reached the compositor late, and the compositor repeated the key in the
+meantime. Companion 13ed9f7 relays the cover from its own thread.
+
+Freezes: no memory pressure at rest (PSI zero), but THP was `always` (the
+kernel default here; Ubuntu's kernels use `madvise`) and kswapd woke at
+0.1 % of memory, so reclaim under load was done by the allocating task,
+the compositor included. Device 2.98 sets `vm.watermark_scale_factor = 125`
+and THP `madvise`.
+
+Power-offs: the gauge reads sanely (81 % at 4.10 V, OCV 4.13 V), and the
+journal holds no low-battery shutdown, so there is nothing to fix yet. The
+battery driver now logs the loaded voltage, the current and the OCV at each
+step below 35 %, so the next power-off leaves evidence in the journal. UPower
+is not involved: its critical action (HybridSleep, unavailable here, so power
+off) only fires at 2 %.
+
+Our own processes, over 3 h at rest: Galaxy Companion's hardware service
+0.8 % of a core, the fingerprint UI broker 0.5 %, the secure fingerprint
+service 0.3 %. Not changed tonight.
+
+### The interim 2.1.1
+
+`ubuntu-26.04-sm-x910-v2.1.1.zip`, 1,756,589,837 bytes, SHA-256
+`183a310499acb1f63f8a31c21d4595de3a410f058dc135635bf98b3d473ee7f8`, from
+revision 5745032 (source tree
+`c20572e6925c5d3124eafe03a9871dc9b86c9d3513fd99366fcdf7db8ae4f8f5`). Same
+rootfs input, initramfs and libfprint as 2.1.0; the kernel is the 7.2.9 UFS
+ICE build with tonight's drivers, built incrementally in the same tree:
+signing key, release, configuration and DTB unchanged, `Module.symvers`
+only gains `dpu_frame_activity_hook` (no CRC changes), and 59 of the 63
+modules differ from 2.1.0's byte for byte even after stripping debug data;
+probably their split BTF following the new vmlinux, not checked. They ship
+together with this kernel. Of the boot images only
+`boot.img` changes (`346fbaad…`); init_boot, vendor_boot, dtbo and vbmeta
+are byte-identical to 2.1.0's. Packages: device 2.98, gnome-settings-daemon
+`+gts9u2`, Galaxy Companion 1.0.2 at 13ed9f7 and its transitional package
+1:1.0.2. Static checks and the update payload check pass. Kept on D: in
+`gts9u-build-2.1.1`.
+
+Installed from Galaxy Companion's updater on the development tablet. Before
+that, `boot`, `init_boot`, `vendor_boot` and `dtbo` were saved to
+`/var/backups/gts9u-before-2.1.1` (root only). Nothing is published.
+
+After the update and its reboot (05:34 to 05:38): kernel 7.2.9-dirty from
+the new `boot.img`, root read/write, dpkg audit clean, device 2.98,
+gnome-settings-daemon `+gts9u2`, Galaxy Companion 1:1.0.2, updater state
+`complete`. Startup 27.2 s. `vm.watermark_scale_factor` 125, THP
+`madvise`, the user environment generator gives `GSK_RENDERER=cairo`. The
+only failed unit is the owner's Proton VPN split-tunnelling service, which
+is not part of the port. The backlight came up at 102/2047 after 93 at
+shutdown (auto-brightness on in the session): no longer the jump of about
+340 steps the greeter used to cause. The SM5714 and SM5440 probe as before;
+the charging paths were not exercised, as no charger was connected.
