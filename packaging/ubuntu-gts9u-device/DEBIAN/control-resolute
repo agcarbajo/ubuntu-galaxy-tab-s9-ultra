@@ -1,5 +1,5 @@
 Package: ubuntu-gts9u-device
-Version: 2.98
+Version: 2.99
 Section: admin
 Priority: optional
 Architecture: arm64
