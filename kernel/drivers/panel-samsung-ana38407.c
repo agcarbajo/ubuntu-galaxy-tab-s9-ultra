@@ -744,9 +744,13 @@ static void ana38407_frame_kickoff(bool vrr)
 					ctx->vrr_follow_until =
 						ktime_add_ms(now, ctx->vrr_hold_ms);
 					act_now = true;
-				} else {
-					ctx->vrr_last_fit = ANA38407_VRR_AUTO;
 				}
+				/*
+				 * A window that fits nothing leaves vrr_last_fit: the
+				 * first one after a re-measure starts on the drive
+				 * change itself and often fails.  Input and idle
+				 * clear it.
+				 */
 			}
 		}
 	}
