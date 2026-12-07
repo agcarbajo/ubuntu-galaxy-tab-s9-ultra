@@ -1,0 +1,78 @@
+#!/usr/bin/python3
+"""Give GNOME Shell's compositor threads a utilization floor (uclamp.min).
+
+The SM8550 scheduler places a thread by its tracked utilization, so the
+Shell's bursty frame work starts on a little core, or at a low clock, and
+only moves once the burst is mostly over.  Android avoids this by clamping
+its compositor's minimum utilization; this does the same for the Shell's main
+thread, which lays out and paints, and its KMS thread, which commits frames.
+
+Measured on the SM-X910 with fourteen applications open: the overview's
+first frame came 113-179 ms after Super, 63-105 ms with a floor of 512, and
+1024 was no better.  Battery current did not change measurably.
+
+Run as the session user: raising one's own thread's clamp needs no privilege.
+Usage: ubuntu-gts9u-shell-uclamp PID [MIN]
+"""
+import ctypes
+import struct
+import sys
+import time
+from pathlib import Path
+
+SYS_SCHED_SETATTR = 274          # arm64
+SCHED_FLAG_KEEP_POLICY = 0x08
+SCHED_FLAG_KEEP_PARAMS = 0x10
+SCHED_FLAG_UTIL_CLAMP_MIN = 0x20
+
+
+def set_uclamp_min(libc, tid, value):
+    # struct sched_attr, version 1 (56 bytes): policy and nice kept as they are.
+    attr = struct.pack('IIQiIQQQII', 56, 0,
+                       SCHED_FLAG_KEEP_POLICY | SCHED_FLAG_KEEP_PARAMS |
+                       SCHED_FLAG_UTIL_CLAMP_MIN,
+                       0, 0, 0, 0, 0, value, 1024)
+    if libc.syscall(SYS_SCHED_SETATTR, tid, ctypes.create_string_buffer(attr), 0):
+        return ctypes.get_errno()
+    return 0
+
+
+def kms_thread(pid):
+    for task in Path(f'/proc/{pid}/task').iterdir():
+        try:
+            if task.joinpath('comm').read_text().strip() == 'KMS thread':
+                return int(task.name)
+        except OSError:
+            pass
+    return None
+
+
+def main():
+    compatible = Path('/proc/device-tree/compatible').read_bytes().split(b'\0')
+    if b'samsung,gts9uwifi' not in compatible:
+        return 0
+    pid = int(sys.argv[1])
+    value = int(sys.argv[2]) if len(sys.argv) > 2 else 512
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    # Mutter starts the KMS thread while it brings the display up, before it
+    # reports ready, but allow it a moment.
+    kms = None
+    for _ in range(20):
+        kms = kms_thread(pid)
+        if kms:
+            break
+        time.sleep(0.25)
+
+    for name, tid in (('main', pid), ('KMS', kms)):
+        if tid is None:
+            print(f'no {name} thread in {pid}', flush=True)
+            continue
+        err = set_uclamp_min(libc, tid, value)
+        print(f'{name} thread {tid}: uclamp.min {value}' +
+              (f' failed, errno {err}' if err else ''), flush=True)
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

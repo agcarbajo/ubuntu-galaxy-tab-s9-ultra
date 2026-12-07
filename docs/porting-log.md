@@ -9549,3 +9549,76 @@ is still open.
 - Installed as an experimental boot image over 2.1.1 (boot sha256
   `1be3f232…`, modules `75cb5bdf…`); rollback
   `/var/backups/gts9u-before-vrr-exp/rollback.sh`.
+
+## 2026-12-07: drive-change dimming, content following, laptop charger, Shell under load
+
+### Dimming at 120 ↔ 60 Hz
+
+The owner watched a grey fullscreen label while the panel switched
+120HS → 60HS → 120HS three times per `glut_order` variant, the label
+changing 2 s before each switch:
+
+| Variant | Sequence | Owner saw |
+| --- | --- | --- |
+| A (`glut_order=0`, `te_sync=1`) | GLUT, then VRR_SETTING, after a TE | nothing |
+| B (1) | VRR_SETTING, then GLUT | nothing |
+| C (2) | VRR_SETTING, TE, GLUT | a clear dim at every switch |
+| D (3) | GLUT, TE, VRR_SETTING | faint |
+| E (4) | no GLUT | faint |
+| F (0, `te_sync=0`) | A without the TE wait | faint |
+
+So the dim is one frame on the new drive with the old gamma offset (C),
+the offset is needed (E), and so is the TE alignment (F). The default (A)
+stays.
+
+### Content cadence
+
+`fpsapp.py` (redraw every Nth GTK tick) only reached ~24 fps with ±2 ms
+jitter, so its first run stayed at 120 Hz; a client paced on an absolute
+clock, like a video player, was followed: 30 fps → 30HS, 60 → 60HS,
+120 → 120HS. DPU kickoffs lie up to ~2 ms either side of their TE because
+they follow the compositor's commit, and one late commit could hold a
+60 fps client at 120 Hz for 8 s. The cadence check now gives each interval
+half a TE of slack, lets two of twelve miss and accepts an average within
+5 % (commit eb71081); a cadence that the next measurement confirms is held
+twice as long, up to 64 s (eb71081, 1260b1b). Measured over 40 s: 60 fps
+locked in 0.65 s, 30 fps in 0.95 s, each re-measure costs ~0.4 s at
+120 Hz. The 1260b1b image (boot `08bde83d…`, modules `47095838…`) is
+written to `boot` and not yet booted.
+
+### Laptop charger
+
+Fixed PDOs only: 5/9/12/15 V at 3 A and 20 V at 5 A, no PPS. TCPM takes
+9 V 1.66 A (15 W, the same as Samsung's limit for non-PPS PD). Into the
+battery: +2.2-2.4 A at 3.84 V with the desktop in use, 20 → 26 % in 23 min
+during the load test below, about net zero with eight cores saturated.
+Battery 27-29 °C.
+
+### GNOME Shell with fourteen applications
+
+Opened Chrome (seven sites), VS Code, Terminal, Settings, Galaxy Companion,
+Telegram, ChatGPT, Claude, Files, Text Editor, System Monitor, Calculator,
+Steam and Android Studio 4 s apart: 3.9 GB went to zram, 2.8 GB stayed
+available, no OOM, GPU fault or crash in the journal. During the launches
+the hottest zone reached 91 °C and the overview dropped frames (gaps up to
+50 ms). Once settled, the Shell's main thread waited 27-64 ms per 3 s for a
+CPU and took no major faults, so neither CPU contention nor swap was the
+problem. Alt+Tab drew its first frame 1-36 ms after Alt was released.
+
+The overview was slow to start: 131-253 ms (typically ~220) from Super to
+its first frame, and since its animation is clocked, it then showed only
+17-28 of its frames. The main thread ran its overview set-up on whichever
+core its low tracked utilization put it on. With `uclamp.min` 512 on the
+main and KMS threads the set-up runs on cpu7 (the X3): 111-190 ms
+(typically ~120), 23-34 frames; 1024 was no better, and battery current did
+not change measurably (three alternating 25 s rounds, within ±50 mA). With
+all eight cores busy both settings gave 110-150 ms. What remains is the
+Shell's own JavaScript building ~20 window previews. Raising the main
+thread to nice -10 made no measurable difference and is not used; Mutter
+deliberately runs its KMS thread at nice -15 through rtkit, not realtime.
+
+New in `ubuntu-gts9u-device` 2.99: `/usr/libexec/ubuntu-gts9u-shell-uclamp`,
+run from `org.gnome.Shell@.service.d/60-gts9u-uclamp.conf` as
+`ExecStartPost` (the session user may raise its own threads' clamp).
+Installed on the tablet by hand and applied to the running Shell; the
+package itself is not rebuilt yet.
