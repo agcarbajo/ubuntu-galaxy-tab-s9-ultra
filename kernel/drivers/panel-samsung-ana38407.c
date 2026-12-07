@@ -107,8 +107,11 @@ static const u8 ana38407_expected_id[3] = { 0x80, 0x00, 0x04 };
  *   - Content cadence.  Frames that keep arriving at a steady 30 or 60 fps
  *     (a video, a game) are measured at 120 Hz and the panel follows them on
  *     the lower drive: 30 fps at 30HS, 60 fps at 60HS.  Desktop animations
- *     run at 120 fps and keep 120 Hz; input always returns to it.  Every
- *     ANA38407_VRR_HOLD_MS the panel goes back to 120 Hz to measure again.
+ *     run at 120 fps and keep 120 Hz; input always returns to it.  After
+ *     ANA38407_VRR_HOLD_MS the panel goes back to 120 Hz to measure again,
+ *     and each measurement that finds the same cadence doubles the hold.
+ *     A frame that misses its TE is tolerated when the next one makes up
+ *     for it, as a compositor commit that just misses its deadline does.
  *     This covers GNOME's variable refresh rate too: Mutter sets the CRTC's
  *     VRR_ENABLED for a fullscreen surface when the user picked a variable
  *     refresh rate (the connector reports vrr_capable), and then presents
@@ -252,8 +255,12 @@ MODULE_PARM_DESC(current_mode, "the mode the panel runs now");
 
 /* Frames measured at 120 Hz before a VRR cadence is trusted. */
 #define ANA38407_VRR_SAMPLES		12
-/* How long a followed cadence is kept before measuring it again. */
+/*
+ * How long a followed cadence is kept before measuring it again: doubled
+ * each time the measurement finds the same cadence, up to the maximum.
+ */
 #define ANA38407_VRR_HOLD_MS		8000
+#define ANA38407_VRR_HOLD_MAX_MS	64000
 
 /* Set by the panel at probe, called by the DPU at every frame kickoff. */
 extern void (*dpu_frame_vrr_hook)(bool vrr_enabled);
@@ -286,6 +293,9 @@ struct ana38407 {
 	u32 vrr_interval[ANA38407_VRR_SAMPLES];
 	u8 vrr_count;
 	u8 vrr_follow;
+	/* The cadence the last measurement found, and how long it is held. */
+	u8 vrr_last_fit;
+	unsigned int vrr_hold_ms;
 	ktime_t vrr_follow_until;
 	u16 user_brightness;
 	bool prepared;
@@ -549,33 +559,38 @@ static u8 ana38407_rate_mode(unsigned int hz)
 /*
  * The lowest panel rate whose period is a whole multiple of a steady frame
  * interval measured at 120 Hz, where every frame lands on a TE: 30 fps is
- * exactly four TEs, 60 fps two (15 fps fits 30 Hz).  Anything that is not
- * steady within 1/8, or fits no rate within 2 % (24 fps among them), stays
- * at 120 Hz, which shows it without judder.
+ * exactly four TEs, 60 fps two (15 fps fits 30 Hz).  The kickoff follows
+ * the compositor's commit, which lands up to a couple of milliseconds either
+ * side of its TE, so each interval has half a TE of slack; two that miss
+ * (one late commit and the early one after it) are let through.  Anything
+ * else, or an average that fits no rate within 5 % (24 and 25 fps among
+ * them), stays at 120 Hz, which shows it without judder.
  */
 static u8 ana38407_vrr_cadence(const u32 *interval_us, int n)
 {
 	static const unsigned int rates[] = { 30, 60 };
-	u32 min = U32_MAX, max = 0;
+	const s32 slack = USEC_PER_SEC / 120 / 2;
 	u64 sum = 0;
 	u32 avg;
-	int i;
+	int i, j;
 
-	for (i = 0; i < n; i++) {
-		min = min(min, interval_us[i]);
-		max = max(max, interval_us[i]);
+	for (i = 0; i < n; i++)
 		sum += interval_us[i];
-	}
 	avg = div_u64(sum, n);
-	if (max - min > avg / 8)
-		return ANA38407_VRR_120HS;
 
 	for (i = 0; i < ARRAY_SIZE(rates); i++) {
 		u32 period = USEC_PER_SEC / rates[i];
 		u32 k = DIV_ROUND_CLOSEST(avg, period);
+		s32 frame = k * period;
+		int missed = 0;
 
 		/* the panel repeats each frame k times */
-		if (k >= 1 && abs((s32)avg - (s32)(k * period)) <= period / 50)
+		if (k < 1 || abs((s32)avg - frame) > period / 20)
+			continue;
+		for (j = 0; j < n; j++)
+			if (abs((s32)interval_us[j] - frame) > slack)
+				missed++;
+		if (missed <= 2)
 			return ana38407_rate_mode(rates[i]);
 	}
 	return ANA38407_VRR_120HS;
@@ -609,6 +624,7 @@ static u8 ana38407_target_locked(struct ana38407 *ctx, ktime_t now, s64 *next_ms
 	if (follow != ANA38407_VRR_AUTO && idle_ms >= delay) {
 		/* The followed content stopped: plain idle from here. */
 		ctx->vrr_follow = ANA38407_VRR_AUTO;
+		ctx->vrr_last_fit = ANA38407_VRR_AUTO;
 		ctx->vrr_count = 0;
 		follow = ANA38407_VRR_AUTO;
 	}
@@ -696,6 +712,7 @@ static void ana38407_frame_kickoff(bool vrr)
 
 	if (!(READ_ONCE(follow_content) || (vrr && READ_ONCE(follow_vrr)))) {
 		ctx->vrr_follow = ANA38407_VRR_AUTO;
+		ctx->vrr_last_fit = ANA38407_VRR_AUTO;
 		ctx->vrr_count = 0;
 	} else if (ctx->vrr_follow != ANA38407_VRR_AUTO &&
 		   ktime_after(now, ctx->vrr_follow_until)) {
@@ -716,10 +733,19 @@ static void ana38407_frame_kickoff(bool vrr)
 
 				ctx->vrr_count = 0;
 				if (fit != ANA38407_VRR_120HS) {
+					/* The same cadence again: trust it for longer. */
+					if (fit == ctx->vrr_last_fit && ctx->vrr_hold_ms)
+						ctx->vrr_hold_ms = min(ctx->vrr_hold_ms * 2,
+								       (unsigned int)ANA38407_VRR_HOLD_MAX_MS);
+					else
+						ctx->vrr_hold_ms = ANA38407_VRR_HOLD_MS;
+					ctx->vrr_last_fit = fit;
 					ctx->vrr_follow = fit;
 					ctx->vrr_follow_until =
-						ktime_add_ms(now, ANA38407_VRR_HOLD_MS);
+						ktime_add_ms(now, ctx->vrr_hold_ms);
 					act_now = true;
+				} else {
+					ctx->vrr_last_fit = ANA38407_VRR_AUTO;
 				}
 			}
 		}
@@ -747,6 +773,7 @@ static void ana38407_input_event(struct input_handle *handle, unsigned int type,
 	spin_lock_irqsave(&ctx->stat_lock, flags);
 	ctx->last_activity = ktime_get();
 	ctx->vrr_follow = ANA38407_VRR_AUTO;
+	ctx->vrr_last_fit = ANA38407_VRR_AUTO;
 	ctx->vrr_count = 0;
 	spin_unlock_irqrestore(&ctx->stat_lock, flags);
 
@@ -1579,6 +1606,7 @@ static int ana38407_probe(struct mipi_dsi_device *dsi)
 	INIT_WORK(&ctx->active_work, ana38407_active_work);
 	spin_lock_init(&ctx->stat_lock);
 	ctx->vrr_follow = ANA38407_VRR_AUTO;
+	ctx->vrr_last_fit = ANA38407_VRR_AUTO;
 	ctx->glut_row = -1;
 	ctx->user_brightness = ANA38407_DEFAULT_BRIGHTNESS;
 
