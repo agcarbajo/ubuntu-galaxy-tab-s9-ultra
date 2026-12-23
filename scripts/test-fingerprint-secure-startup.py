@@ -66,6 +66,35 @@ class Startup(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'already attempted'):
                 startup.fresh_preflight()
 
+    def preflight(self, working_directory=True, firmware='updates'):
+        """runtime_preflight() on a runtime that lacks nothing else."""
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        runtime, kernel = root / 'runtime', root / 'firmware'
+        (runtime / ('spdaemon-cwd' if working_directory else 'bin')).mkdir(parents=True)
+        (kernel / 'updates').mkdir(parents=True)
+        if firmware is not None:
+            (kernel / firmware / 'spss1p.mdt').write_bytes(b'x')
+        manifest = root / 'runtime.sha256'
+        manifest.touch()
+        with patch.multiple(startup, RUNTIME=runtime, MANIFEST=manifest, KERNEL_FIRMWARE=kernel,
+                            protected=lambda path: None, command=lambda *args: '/'), \
+             patch.object(Path, 'resolve', lambda self, strict=False: self):
+            startup.runtime_preflight()
+
+    def test_a_complete_runtime_passes(self):
+        self.preflight()
+        self.preflight(firmware='.')
+
+    def test_a_kernel_without_the_firmware_is_told_apart(self):
+        with self.assertRaisesRegex(RuntimeError, 'spss1p.mdt'):
+            self.preflight(firmware=None)
+
+    def test_a_runtime_without_the_working_directory_is_told_apart(self):
+        with self.assertRaisesRegex(RuntimeError, 'working directory'):
+            self.preflight(working_directory=False)
+
     def test_check_never_starts_hardware(self):
         with patch.object(startup.sys, 'argv', ['secure', '--check']), \
              patch.object(startup, 'runtime_preflight') as preflight, \

@@ -76,10 +76,20 @@ if [ -f "$PROVISIONED/firmware/calib.dat" ]; then
 	fi
 else
 	echo "  this tablet's calibration: MISSING"
-	echo '  The driver falls back to the packaged directory, which carries another'
-	echo "  tablet's calibration: it enrols and never recognises a finger here."
-	echo '  This is the fault to fix first.'
-	fault 'this tablet has no calibration of its own, so the packaged (foreign) one is in use'
+	echo '  Every reader has its own, and another one would enrol and never'
+	echo '  recognise a finger, so the driver does not start without it.'
+	fault 'this tablet has no calibration of its own'
+fi
+
+section 'secure processor'
+# It keeps the key that fingerprints are saved with.  The kernel starts it from
+# a file that provisioning takes from this tablet.
+KERNEL_FIRMWARE=${GTS9U_FP_KERNEL_FIRMWARE:-/usr/lib/firmware}
+if [ -f "$KERNEL_FIRMWARE/updates/spss1p.mdt" ] || [ -f "$KERNEL_FIRMWARE/spss1p.mdt" ]; then
+	echo '  firmware: where the kernel looks for it'
+else
+	echo '  firmware: MISSING'
+	fault 'the secure processor has no firmware, so it cannot start'
 fi
 
 section 'services'
@@ -143,5 +153,5 @@ fi
 echo
 echo '  Paste this whole output into'
 echo '  https://github.com/agcarbajo/ubuntu-galaxy-tab-s9-ultra/issues/9'
-echo '  It is the six stages that have to agree, and it names no personal data:'
+echo '  It is the seven stages that have to agree, and it names no personal data:'
 echo '  no account, no fingerprint template and no serial number.'
