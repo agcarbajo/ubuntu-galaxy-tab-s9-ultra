@@ -28,8 +28,9 @@ mkfake() {  # $1 = name, rest = body
 }
 
 reset() {  # a tablet where every stage is satisfied
-	rm -rf "$W/bin" "$W/device" "$W/provision" "$W/state"
-	mkdir -p "$W/bin" "$W/device" "$W/state/firmware"
+	rm -rf "$W/bin" "$W/device" "$W/provision" "$W/state" "$W/kernel"
+	mkdir -p "$W/bin" "$W/device" "$W/state/firmware" "$W/kernel/updates"
+	printf 'firmware' > "$W/kernel/updates/spss1p.mdt"
 	# A unit that read its own calibration out of its own EFS.
 	printf 'calibration' > "$W/state/firmware/calib.dat"
 	printf '#!/bin/sh\necho "EL721 provisioning status"\necho "  device node: present"\n' \
@@ -44,7 +45,7 @@ reset() {  # a tablet where every stage is satisfied
 esac'
 	mkfake journalctl 'echo "kernel: egis-el721 el721: X916 secure companion ready"'
 	# every package at this port's own build, as an installed tablet has them
-	mkfake dpkg-query 'echo 1:1.95.1+tod1-0ubuntu3~gts9u3'
+	mkfake dpkg-query 'echo 1:1.95.1+tod1-0ubuntu3~gts9u4'
 	mkfake busctl 'echo "ao 1 \"/net/reactivated/Fprint/Device/0\""'
 }
 
@@ -53,6 +54,7 @@ run() {
 	GTS9U_FP_PROVISION="$W/provision" \
 	GTS9U_FP_DEVICE="$W/device" \
 	GTS9U_FP_STATE="$W/state" \
+	GTS9U_FP_KERNEL_FIRMWARE="$W/kernel" \
 		bash "$COMMAND" 2>&1
 }
 
@@ -116,18 +118,34 @@ esac
 
 echo
 echo '== 6. no calibration of this tablet =='
-# The packaged directory is another unit's calibration: the reader enrols and
-# never recognises a finger, and before this the only sign was silence.
+# The driver does not start without it, and the verdict has to say why.
 reset
 rm -f "$W/state/firmware/calib.dat"
 out=$(verdict)
 case "$out" in
-	*'no calibration of its own'*) ok 'a foreign calibration is named as the fault' ;;
+	*'no calibration of its own'*) ok 'a missing calibration is named as the fault' ;;
 	*) bad "unexpected verdict: $out" ;;
 esac
 
 echo
-echo '== 7. the first unsatisfied stage wins =='
+echo '== 7. the secure processor has no firmware =='
+reset
+rm -f "$W/kernel/updates/spss1p.mdt"
+out=$(verdict)
+case "$out" in
+	*'secure processor has no firmware'*) ok 'a missing secure processor firmware is named' ;;
+	*) bad "unexpected verdict: $out" ;;
+esac
+printf 'firmware' > "$W/kernel/spss1p.mdt"
+out=$(verdict)
+case "$out" in
+	*'Every stage above reports what a working reader reports'*)
+		ok 'the other place where the kernel looks counts too' ;;
+	*) bad "unexpected verdict: $out" ;;
+esac
+
+echo
+echo '== 8. the first unsatisfied stage wins =='
 # Both the device and the calibration are missing: the verdict must name the
 # one that comes first, because fixing a later stage cannot help.
 reset
@@ -140,7 +158,7 @@ case "$out" in
 esac
 
 echo
-echo '== 8. it refuses to run without root =='
+echo '== 9. it refuses to run without root =='
 reset
 mkfake id 'echo 1000'
 out=$(run)

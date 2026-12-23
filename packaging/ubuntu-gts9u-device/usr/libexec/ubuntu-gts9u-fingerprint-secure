@@ -31,6 +31,9 @@ RUNTIME, MANIFEST = select_runtime()
 STATE = Path('/run/gts9u-fingerprint-secure')
 LOG = Path('/var/log/gts9u-fingerprint-secure')
 OWNER = '/usr/libexec/ubuntu-gts9u-fingerprint-secure-owner'
+# What qcom_spss asks the kernel for, and where the kernel looks for it.
+SPSS_FIRMWARE = 'spss1p.mdt'
+KERNEL_FIRMWARE = Path('/usr/lib/firmware')
 MODULES = ('qcom_spss_irq', 'qcom_sp_hlos_heap', 'qcom_glink_spss',
            'qcom_spss', 'spss_utils', 'spcom', 'snvm', 'qcomtee')
 
@@ -45,6 +48,11 @@ def command(*args):
 def remoteprocs():
     return [p for p in Path('/sys/class/remoteproc').glob('remoteproc*')
             if 'spss' in (p / 'name').read_text().lower()]
+
+def firmware_present(name):
+    release = os.uname().release
+    return any((KERNEL_FIRMWARE / directory / name).is_file()
+               for directory in ('updates/' + release, 'updates', release, '.'))
 
 def runtime_preflight():
     protected(RUNTIME)
@@ -66,6 +74,12 @@ def runtime_preflight():
         if path.resolve() != path or command('findmnt', '-n', '-o', 'TARGET', '-T', str(path)) != '/':
             raise RuntimeError('NVM must be Ubuntu-local, not an Android mount')
     protected(Path(OWNER))
+    # Without either of these the daemons start and nothing says why the secure
+    # processor never does.
+    if not (RUNTIME / 'spdaemon-cwd').is_dir():
+        raise RuntimeError('spdaemon has no working directory: the runtime is incomplete')
+    if not firmware_present(SPSS_FIRMWARE):
+        raise RuntimeError(f'the kernel has no {SPSS_FIRMWARE}: the secure processor cannot start')
     for module in MODULES:
         command('modinfo', '-n', module)
 

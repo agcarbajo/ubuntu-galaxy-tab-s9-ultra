@@ -18,6 +18,48 @@ chrome options retain GNOME 46 behavior and omit the removed option on GNOME
 The regression uses GNOME 50's actual `_trackActor` and parameter parser.
 See the [physical recovery evidence](recovery-26.04-bootloop-20261018.md).
 
+## Other tablets: what the first boot was missing (2026-12-23)
+
+Provisioning from the tablet's own partitions (next section) was right but not
+complete. Two things existed only where this port was developed, and without
+either of them the secure processor never starts, `fprintd` is never let
+through and the reader does not appear:
+
+- **Its firmware.** `qcom_spss.c` asks the kernel for `spss1p.mdt` and its
+  segments, and no package or helper of this port put them where the kernel
+  looks. They are in `apnhlos`, next to the TAs. Provisioning now takes them
+  from there, checks each segment against the header, and links them from
+  `/usr/lib/firmware/updates`.
+- **The directory `spdaemon` is started in.** It holds the firmware's name.
+  Provisioning copied that name from `spss_utils`, a module that the
+  supervisor only loads after provisioning has finished, so on a fresh tablet
+  the directory was never made and starting the daemon failed. The name is
+  now written from the firmware that was provisioned. The daemon reads nine
+  bytes of it, so it says `spss1p.md`, on One UI too.
+
+The supervisor now checks for both before it starts anything, and
+`gts9u-fingerprint-check` names the secure processor as a stage of its own.
+
+Three more things changed with it:
+
+- The optical blob (`egoptbds.dat`) is not asked for any more. It is what the
+  TA learns about its display. Samsung's service loads a saved one with
+  operation 81 and saves what operation 82 returns; the TA does not read the
+  input of 82. This port sent its file with 82, so it has always worked with
+  an empty blob, and now it says so.
+- The driver reads the provisioned directory and no other. Without this
+  tablet's own calibration the reader does not start.
+- A logical partition that `super` holds in several pieces, as an update can
+  leave it, is put together with device-mapper instead of being refused.
+
+`scripts/test-fingerprint-first-boot.py` goes through that first boot on
+made-up partitions, with `vendor` in two pieces, until `fprintd` would be let
+through. The same helper was run on the stock images of X910XXS5DZA1 with a
+made-up calibration, and Samsung's `spdaemon` and `sec_nvm`, emulated, start
+from what it leaves: `spdaemon` prints the same lines as in One UI's log up to
+"Going to start SP From kernel". **No tablet has run this yet**, neither the
+development one nor another.
+
 ## Other tablets: not working in release 1.3.0 (2026-10-17)
 
 Two independent owners report that Ubuntu never shows the reader
@@ -855,8 +897,8 @@ same opcode transitions One UI uses, where opcode `8` means reset the sensor
 and opcode `9` is acknowledged with control opcode `83` instead of a power
 cycle; the two bootstrap controls are advisory, and operation `76` answers
 status `51` on this tablet while startup continues; and the optical
-`egoptbds.dat` blob is uploaded in chunks through the control command rather
-than in one message.
+blob starts empty (see the correction at the top: `egoptbds.dat` was sent with
+an operation that does not read it).
 
 The calibration inputs are proprietary and stay out of the repository.
 `scripts/import-fingerprint-firmware.sh` packages them from a directory the
@@ -1031,17 +1073,17 @@ command 1   Prepare
 control 76  with room declared for a response
 control 88  (this build answers 51; the stock service skips the calibration
             update for an optical sensor anyway)
-control 81  reset the optical blob
-control 82  the blob itself, 1204124 bytes in one piece
+control 81  load_bds
+control 82  update_bds, 1204124 bytes
 control 22  set_enroll_session
 ```
 
 Two of those were wrong here and are now fixed. Operation 76 answers 51 unless
 the caller declares a response capacity, exactly like operation 12. And the
-optical blob does not go through operation 81 at all: 81 only frees whatever
-the TA holds, and 82 appends, with a chunk index of 0 to 3 in the scalar field
-and up to `0x2a3000` bytes per chunk, the first chunk declaring the total. This
-port was sending the bytes to 81, which threw them away.
+optical blob was read here the wrong way round: 81 loads one, with a chunk
+index of 0 to 3 in the scalar field and up to `0x2a3000` bytes per chunk, and
+82 returns the current one, in the same pieces. The names are in Samsung's
+service (`load_bds`, `update_bds`) and in the TA's own messages for each.
 
 Disassembling what the matcher's configuration is built from finally named the
 missing input. The TA carries a table of twenty-nine Samsung model codes —

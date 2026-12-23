@@ -43,9 +43,15 @@ jobs:
       - name: Test provisioning, the Wi-Fi sleep hook, the sleep state and the clock
         run: |
           sudo python3 scripts/test-fingerprint-provision.py
+          python3 scripts/test-fingerprint-secure-startup.py
           bash scripts/test-ath12k-sleep.sh
           bash scripts/test-sleep-mode.sh
           python3 scripts/test-rtc-time.py
+      - name: Test the fingerprint reader's first boot on made-up partitions
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mtools dosfstools dmsetup
+          sudo python3 scripts/test-fingerprint-first-boot.py
       - name: Test the console hold unit and the enablement list
         run: python3 scripts/test-console-hold.py
       - name: Test the installer's boot image read-back

@@ -1,14 +1,13 @@
 #!/usr/bin/python3
 """Provision the EL721 fingerprint stack from this tablet's own partitions.
 
-Release 1.3.0 only worked on the development unit: its root filesystem has no
-Android secure runtime (`sec_nvm`, `spdaemon` and their libraries), and the
-packaged `calib.dat` is that unit's factory calibration.  Neither can be
-redistributed, and neither is needed from outside: every SM-X910 already
-carries all of it.  This helper reads it from the tablet itself, read-only:
+None of what the reader needs can be redistributed, and none of it is needed
+from outside: every SM-X910 already carries all of it.  This helper reads it
+from the tablet itself, read-only:
 
-- the signed `dualfp`, `skeymast` and `hwvault` TrustZone applications from
-  the `apnhlos` firmware partition (vfat), exactly what One UI loads from
+- the signed `dualfp`, `skeymast` and `hwvault` TrustZone applications and the
+  firmware of the secure processor (`spss1p`) from the `apnhlos` firmware
+  partition (vfat), exactly what One UI loads from
   `/vendor/firmware_mnt/image`;
 - this unit's EL721 factory calibration from `sec_efs` (ext4, mounted
   `ro,noload`; it is never written; `efs` is tried as a fallback);
@@ -26,8 +25,9 @@ carries all of it.  This helper reads it from the tablet itself, read-only:
 
 Results are installed atomically under /var/lib/ubuntu-gts9u/fingerprint and
 described in provenance.json.  `--check` only reports; it writes nothing.
-The secure startup supervisor and libfprint prefer this directory and fall
-back to the legacy packaged paths when it does not exist.
+The kernel finds the secure processor's firmware there through links in
+/usr/lib/firmware/updates.  libfprint reads this directory and no other: a
+calibration that is not this tablet's own is worse than none.
 
 The log-capture shim (`liblog_capture.so`) is this port's own LD_PRELOAD
 library, not an Android file; it is taken from the installed package or the
@@ -35,7 +35,6 @@ legacy runtime and reported as missing otherwise.
 """
 import argparse
 import contextlib
-import glob
 import hashlib
 import io
 import json
@@ -55,7 +54,8 @@ RUNTIME = STATE / 'runtime'
 MANIFEST = STATE / 'runtime.sha256'
 PROVENANCE = STATE / 'provenance.json'
 LEGACY_RUNTIME = Path('/var/lib/ubuntu-gts9u/android-secnvm-root')
-PACKAGED_FIRMWARE = Path('/usr/lib/firmware/gts9u/fingerprint')
+# Where the kernel looks before the directory that packages own.
+KERNEL_FIRMWARE = Path('/usr/lib/firmware/updates')
 PACKAGED_LIBS = Path('/usr/lib/ubuntu-gts9u/fingerprint')
 PACKAGED_SHIM = PACKAGED_LIBS / 'liblog_capture.so'
 # The platform device the driver publishes; a constant so the bench can point
@@ -63,30 +63,24 @@ PACKAGED_SHIM = PACKAGED_LIBS / 'liblog_capture.so'
 DEVICE_NODE = Path('/sys/bus/platform/devices/egis-el721')
 NVM_DIRS = (Path('/mnt/vendor/persist'), Path('/mnt/vendor/spunvm'))
 BY_LABEL = Path('/dev/disk/by-partlabel')
-# spdaemon reads the firmware name from a path relative to its working
-# directory; the live attribute sits under the SPSS remoteproc on this kernel.
-SPSS_UTILS_SYSFS = ('/sys/devices/platform/soc@0/*.remoteproc-spss/remoteproc/*/spss_utils/firmware_name',
-                    '/sys/devices/platform/soc@0/soc@0:qcom,spss_utils/firmware_name')
 MOUNT_ROOT = Path('/run/ubuntu-gts9u-fingerprint-provision')
 
 TA_NAMES = ('dualfp', 'skeymast', 'hwvault')
 TA_SEGMENTS = 9
-# Limits match el721-qtee.c (PREPARE_DATA_MAX and EL721_BDS_MAX).
+# The secure processor's firmware, by the name qcom_spss asks the kernel for.
+SPSS_FIRMWARE = 'spss1p.mdt'
+SPSS_SEGMENT_MAX = 16 * 1024 * 1024
+# Matches el721-qtee.c (PREPARE_DATA_MAX).
 CALIBRATION_MAX = 0x80000
-OPTICAL_MAX = 4 * 1024 * 1024
 # Samsung keeps the biometrics metadata in sec_efs on this model; efs is
 # only a fallback for a layout that differs.
 EFS_PARTITIONS = ('sec_efs', 'efs')
 EFS_CALIBRATION = 'biometrics/meta/egis_calibration_data.bin'
-EFS_OPTICAL = 'biometrics/meta/egoptbds.dat'
-# The canonical paths first, then a search of the same directory tree.  One
-# hard-coded path is the difference between a unit calibrating itself and
-# silently running on the development unit's calibration, which is what the
-# packaged fallback is, and no One UI version has been seen here but this one.
+# The canonical path first, then a search of the same directory tree: not every
+# One UI version has been seen.
 EFS_CALIBRATION_PATTERNS = (EFS_CALIBRATION,
                             'biometrics/**/egis_calibration*.bin',
                             'biometrics/**/*calibration_data*.bin')
-EFS_OPTICAL_PATTERNS = (EFS_OPTICAL, 'biometrics/**/egoptbds*.dat')
 
 # Runtime files, relative to the runtime root, and where Android keeps them.
 # The bootstrap Bionic copies exist on every Android 10+ system image for
@@ -98,7 +92,7 @@ VENDOR_FILES = {
     'lib64/libmdmdetect.so': 'lib64/libmdmdetect.so',
 }
 # Where each system-side file comes from, first match wins.  The order
-# reproduces the hand-assembled runtime validated on the development unit:
+# reproduces the runtime validated on the development tablet:
 # the linker from the runtime APEX (it also serves as its own ld-android.so),
 # the bootstrap Bionic from system, the VNDK 33 libraries the vendor daemons
 # were built against from the VNDK APEX in system_ext.
@@ -128,6 +122,9 @@ SYSTEM_FILES = {
 # HAL that this runtime does not have.
 PORT_LIBS = ('lib64/liblog_capture.so', 'lib64/libvmmem.so', 'lib64/libhardware_legacy.so')
 SHIM = 'lib64/liblog_capture.so'
+# spdaemon reads the firmware's name from a path relative to its working
+# directory.  spss_utils publishes the same text, but only once it is loaded,
+# and the supervisor loads it after this helper has run.
 SPDAEMON_CWD_FILE = 'spdaemon-cwd/sys/devices/platform/soc/soc:qcom,spss_utils/firmware_name'
 RUNTIME_FILES = tuple(VENDOR_FILES) + tuple(SYSTEM_FILES) + PORT_LIBS + (SPDAEMON_CWD_FILE,)
 
@@ -257,16 +254,17 @@ def detect_filesystem(device, offset=0):
 # --- read-only mounts -------------------------------------------------------
 
 class Mount:
-    """Read-only mount of a partition or of a byte range of `super`."""
+    """Read-only mount of a partition or of a logical partition of `super`."""
 
     def __init__(self, label, fstype=None, options='ro', extent=None, image=None):
         self.label = label
         self.fstype = fstype
         self.options = options
-        self.extent = extent
+        self.extent = extent    # (byte ranges in `super`, logical name)
         self.image = image      # a filesystem image file (an APEX payload)
         self.target = None
         self.loop = None
+        self.mapped = None
 
     def __enter__(self):
         if self.image:
@@ -277,16 +275,23 @@ class Mount:
             if not device.is_block_device():
                 raise ProvisionError('partition %s is not present' % self.label)
             source = str(device)
-            target = MOUNT_ROOT / (self.label if not self.extent else self.extent[2])
+            target = MOUNT_ROOT / (self.label if not self.extent else self.extent[1])
         target.mkdir(parents=True, exist_ok=True)
         if self.extent or self.image:
-            argv = ['losetup', '--read-only', '--find', '--show']
-            if self.extent:
-                offset, length, _name = self.extent
-                argv += ['--offset', str(offset), '--sizelimit', str(length)]
-            self.loop = run(argv + [source]).stdout.strip()
-            source = self.loop
-            fstype = detect_filesystem(source)
+            if self.extent and len(self.extent[0]) > 1:
+                source = self._map(source)
+            else:
+                argv = ['losetup', '--read-only', '--find', '--show']
+                if self.extent:
+                    offset, length = self.extent[0][0]
+                    argv += ['--offset', str(offset), '--sizelimit', str(length)]
+                self.loop = run(argv + [source]).stdout.strip()
+                source = self.loop
+            try:
+                fstype = detect_filesystem(source)
+            except (OSError, ProvisionError):
+                self._detach()
+                raise
             if fstype == 'erofs':
                 subprocess.run(['modprobe', 'erofs'], capture_output=True)
             self.fstype = fstype
@@ -303,7 +308,20 @@ class Mount:
         self.target = target
         return target
 
+    def _map(self, device):
+        """A logical partition in several pieces, joined by device-mapper."""
+        ranges, name = self.extent
+        name = 'gts9u-fingerprint-' + name
+        # Left by a run that was cut short.
+        subprocess.run(['dmsetup', 'remove', '--retry', name], capture_output=True)
+        run(['dmsetup', 'create', '--readonly', name], input=dm_table(device, ranges))
+        self.mapped = name
+        return '/dev/mapper/' + name
+
     def _detach(self):
+        if self.mapped:
+            subprocess.run(['dmsetup', 'remove', '--retry', self.mapped], capture_output=True)
+            self.mapped = None
         if self.loop:
             subprocess.run(['losetup', '--detach', self.loop], capture_output=True)
             self.loop = None
@@ -320,7 +338,18 @@ class Mount:
         return False
 
 
+def dm_table(device, ranges):
+    """The device-mapper table that puts byte ranges of a device in a row."""
+    lines, start = [], 0
+    for offset, length in ranges:
+        lines.append('%d %d linear %s %d\n' % (start, length // LP_SECTOR, device, offset // LP_SECTOR))
+        start += length // LP_SECTOR
+    return ''.join(lines)
+
+
 def super_extent(name):
+    """Where a logical partition lies in `super`: its byte ranges, in order.
+    An update can leave one in several pieces."""
     device = BY_LABEL / 'super'
     if not device.is_block_device():
         raise ProvisionError('partition super is not present')
@@ -328,11 +357,9 @@ def super_extent(name):
         blob = handle.read(LP_RESERVED + 2 * LP_GEOMETRY_SIZE + 2 * 65536)
     partitions = parse_lp_metadata(blob)
     found, ranges = select_logical(partitions, name)
-    if len(ranges) != 1:
-        raise ProvisionError('%s spans %d extents; refusing to assemble it'
-                             % (found, len(ranges)))
-    offset, length = ranges[0]
-    return offset, length, found
+    if not ranges:
+        raise ProvisionError('%s is empty' % found)
+    return ranges, found
 
 
 # --- validation -------------------------------------------------------------
@@ -365,6 +392,40 @@ def check_ta(directory, name):
             raise ProvisionError('%s is missing or empty' % segment.name)
 
 
+def spss_segments(mdt):
+    """The segment files that the secure processor's firmware is made of, with
+    their sizes, as its own header lists them."""
+    header = mdt[:52]
+    if len(header) < 52 or header[:4] != ELF_MAGIC or header[4] != 1:
+        raise ProvisionError('%s is not a 32-bit ELF header' % SPSS_FIRMWARE)
+    offset = struct.unpack_from('<I', header, 28)[0]
+    size, count = struct.unpack_from('<HH', header, 42)
+    if size != 32 or not 0 < count <= 32 or offset + size * count > len(mdt):
+        raise ProvisionError('%s has no usable program headers' % SPSS_FIRMWARE)
+    segments = {}
+    for i in range(count):
+        length = struct.unpack_from('<I', mdt, offset + size * i + 16)[0]
+        if length > SPSS_SEGMENT_MAX:
+            raise ProvisionError('%s declares a segment of %d bytes' % (SPSS_FIRMWARE, length))
+        if length:
+            segments['%s.b%02d' % (Path(SPSS_FIRMWARE).stem, i)] = length
+    return segments
+
+
+def check_spss(directory):
+    """All of it is there and none of it is cut: the kernel asks for the
+    segments one by one and only then finds out that one is missing."""
+    mdt = directory / SPSS_FIRMWARE
+    if not mdt.is_file():
+        raise ProvisionError('%s missing' % SPSS_FIRMWARE)
+    segments = spss_segments(mdt.read_bytes())
+    for name, length in segments.items():
+        path = directory / name
+        if not path.is_file() or path.stat().st_size != length:
+            raise ProvisionError('%s is missing or is not %d bytes long' % (name, length))
+    return [SPSS_FIRMWARE] + sorted(segments)
+
+
 def check_size(path, maximum, what):
     size = path.stat().st_size
     if size == 0 or size > maximum:
@@ -380,7 +441,8 @@ def copy_into(source, destination, mode):
 
 
 def collect_firmware(stage, report):
-    """TA segments from apnhlos, calibration from EFS."""
+    """TA segments and secure processor firmware from apnhlos, calibration
+    from EFS."""
     firmware = stage / 'firmware'
     firmware.mkdir(mode=0o700)
     with Mount('apnhlos', 'vfat') as root:
@@ -395,6 +457,19 @@ def collect_firmware(stage, report):
             check_ta(firmware, name)
             report['sources'][name] = {'from': 'apnhlos:image/%s.b00-b08' % name,
                                        'sha256_b00': sha256(firmware / (name + '.b00'))}
+        if not (image / SPSS_FIRMWARE).is_file():
+            raise ProvisionError('apnhlos has no %s' % SPSS_FIRMWARE)
+        copy_into(image / SPSS_FIRMWARE, firmware / SPSS_FIRMWARE, 0o600)
+        for segment in spss_segments((firmware / SPSS_FIRMWARE).read_bytes()):
+            if not (image / segment).is_file():
+                raise ProvisionError('apnhlos has no %s' % segment)
+            copy_into(image / segment, firmware / segment, 0o600)
+        check_spss(firmware)
+        report['sources'][SPSS_FIRMWARE] = {'from': 'apnhlos:image/' + SPSS_FIRMWARE,
+                                            'sha256': sha256(firmware / SPSS_FIRMWARE)}
+    # What the reader learns about its own display is not collected: One UI
+    # keeps it under /data and starts without it on a new tablet.
+    report['sources'].pop('egoptbds.dat', None)
     calibrated = None
     for label in EFS_PARTITIONS:
         if not (BY_LABEL / label).is_block_device():
@@ -408,29 +483,11 @@ def collect_firmware(stage, report):
             report['sources']['calib.dat'] = {
                 'from': label + ':' + source.relative_to(root).as_posix(),
                 'sha256': sha256(firmware / 'calib.dat')}
-            optical = efs_candidate(root, EFS_OPTICAL_PATTERNS, OPTICAL_MAX)
-            if optical is not None:
-                copy_into(optical, firmware / 'egoptbds.dat', 0o600)
-                check_size(firmware / 'egoptbds.dat', OPTICAL_MAX, 'egoptbds.dat')
-                report['sources']['egoptbds.dat'] = {
-                    'from': label + ':' + optical.relative_to(root).as_posix(),
-                    'sha256': sha256(firmware / 'egoptbds.dat')}
             calibrated = label
             break
     if calibrated is None:
         raise ProvisionError('neither %s has %s; this unit cannot be calibrated from itself'
                              % (' nor '.join(EFS_PARTITIONS), EFS_CALIBRATION))
-    if not (firmware / 'egoptbds.dat').exists():
-        packaged = PACKAGED_FIRMWARE / 'egoptbds.dat'
-        if not packaged.is_file():
-            raise ProvisionError('no optical blob (egoptbds.dat) in EFS or in the packaged firmware')
-        copy_into(packaged, firmware / 'egoptbds.dat', 0o600)
-        check_size(firmware / 'egoptbds.dat', OPTICAL_MAX, 'egoptbds.dat')
-        report['sources']['egoptbds.dat'] = {'from': 'package:' + str(packaged),
-                                             'sha256': sha256(packaged),
-                                             'warning': 'not from this unit; One UI keeps it under '
-                                                        '/data/vendor/biometrics/meta'}
-        report['warnings'].append('egoptbds.dat taken from the packaged firmware, not from this unit')
 
 
 def efs_candidate(root, patterns, limit):
@@ -544,22 +601,10 @@ def collect_runtime(stage, report):
                                       'the SPU daemons cannot run without it' % Path(name).name)
             report['runtime_complete'] = False
     cwd_file = runtime / SPDAEMON_CWD_FILE
-    # The hand-assembled runtime is the physically validated reference, so its
-    # copy wins on the development unit; elsewhere the live attribute is used.
-    candidates = [LEGACY_RUNTIME / SPDAEMON_CWD_FILE]
-    for pattern in SPSS_UTILS_SYSFS:
-        candidates.extend(sorted(Path(p) for p in glob.glob(pattern)))
-    for candidate in candidates:
-        if candidate.is_file():
-            cwd_file.parent.mkdir(parents=True, exist_ok=True)
-            cwd_file.write_bytes(candidate.read_bytes())
-            os.chmod(cwd_file, 0o644)
-            report['sources'][SPDAEMON_CWD_FILE] = {'from': str(candidate)}
-            break
-    else:
-        report['warnings'].append('spss_utils firmware_name is not readable yet (module not loaded); '
-                                  'spdaemon will read it after the first secure startup')
-        report['runtime_complete'] = False
+    cwd_file.parent.mkdir(parents=True, exist_ok=True)
+    cwd_file.write_text(SPSS_FIRMWARE + '\n')
+    os.chmod(cwd_file, 0o644)
+    report['sources'][SPDAEMON_CWD_FILE] = {'from': 'the name of the provisioned firmware'}
 
 
 def write_manifest(runtime, manifest):
@@ -585,15 +630,41 @@ def ensure_nvm_dirs():
         os.chmod(path, 0o700)
 
 
+def publish_spss():
+    """Let the kernel find the secure processor's firmware.  Links and not
+    copies: what is provisioned stays one set, replaced as a whole."""
+    names = check_spss(FIRMWARE)
+    if not KERNEL_FIRMWARE.is_dir():
+        KERNEL_FIRMWARE.mkdir(parents=True)
+        os.chmod(KERNEL_FIRMWARE, 0o755)
+    for name in names:
+        link, target = KERNEL_FIRMWARE / name, FIRMWARE / name
+        if link.is_symlink() and os.readlink(link) == str(target):
+            continue
+        if link.exists() and not link.is_symlink():
+            log('warning: %s is not a link of ours and is left as it is' % link)
+            continue
+        temporary = link.with_name(link.name + '.new')
+        temporary.unlink(missing_ok=True)
+        temporary.symlink_to(target)
+        temporary.replace(link)
+
+
 # --- state ------------------------------------------------------------------
 
 def current_state():
     """What is installed, without touching the hardware."""
     state = {'firmware': FIRMWARE.is_dir() and all(
         (FIRMWARE / ('%s.b00' % n)).is_file() for n in TA_NAMES) and
-        (FIRMWARE / 'calib.dat').is_file() and (FIRMWARE / 'egoptbds.dat').is_file(),
+        (FIRMWARE / 'calib.dat').is_file(),
+        'spss': False,
         'runtime': RUNTIME.is_dir() and MANIFEST.is_file(),
         'runtime_complete': False, 'provenance': None}
+    try:
+        state['spss'] = bool(check_spss(FIRMWARE))
+    except (ProvisionError, OSError):
+        pass
+    state['firmware'] = state['firmware'] and state['spss']
     if state['runtime']:
         present = {line.split()[1] for line in MANIFEST.read_text().splitlines() if line.strip()}
         state['runtime_complete'] = set(RUNTIME_FILES) <= present and all(
@@ -607,7 +678,8 @@ def current_state():
 
 
 def ta_changed_in_apnhlos(state):
-    """A One UI update replaces the TAs; compare the small first segments."""
+    """A One UI update replaces what apnhlos holds; compare the small first
+    files."""
     recorded = (state.get('provenance') or {}).get('sources', {})
     try:
         with Mount('apnhlos', 'vfat') as root:
@@ -615,6 +687,8 @@ def ta_changed_in_apnhlos(state):
                 digest = sha256(root / 'image' / (name + '.b00'))
                 if recorded.get(name, {}).get('sha256_b00') != digest:
                     return True
+            if recorded.get(SPSS_FIRMWARE, {}).get('sha256') != sha256(root / 'image' / SPSS_FIRMWARE):
+                return True
     except ProvisionError:
         return False
     return False
@@ -656,6 +730,7 @@ def provision(force=False, want_runtime=True):
     need_runtime = want_runtime and (force or not state['runtime_complete'])
     ensure_nvm_dirs()
     if not need_firmware and not need_runtime:
+        publish_spss()
         log('fingerprint firmware and runtime already provisioned from this tablet')
         return 0
     report = {'version': 1, 'time': time.strftime('%Y-%m-%dT%H:%M:%S%z'),
@@ -672,19 +747,15 @@ def provision(force=False, want_runtime=True):
             try:
                 collect_runtime(stage, report)
             except (ProvisionError, OSError, subprocess.CalledProcessError) as error:
-                # Install the firmware anyway.  It is this unit's own TAs and,
-                # above all, its own calibration; throwing it away because the
-                # Android runtime could not be read leaves the driver on the
-                # packaged set, which is the development unit's calibration,
-                # and nothing anywhere says so.  A tablet whose `super` cannot
-                # be mounted -- no Android installed any more, a layout this
-                # parser does not know -- lands exactly there.
+                # Install the firmware anyway: it is this tablet's own, and the
+                # report can then say that only the runtime is missing.
                 runtime_failure = error
                 report['runtime_complete'] = False
                 report['warnings'].append(
                     'the Android runtime could not be read from this tablet: %s' % error)
                 shutil.rmtree(stage / 'runtime', ignore_errors=True)
         install(stage, report)
+    publish_spss()
     for warning in report['warnings']:
         log('warning: ' + warning)
     log('provisioned: firmware=%s runtime=%s complete=%s'
@@ -698,14 +769,11 @@ def provision(force=False, want_runtime=True):
 
 # --- diagnostics ------------------------------------------------------------
 
-def short(digest):
-    return digest[:16] + '…' if digest else '-'
-
-
 def check():
     """Read-only report for issue reports: what this unit has, what is
-    installed, and where they differ.  No partition is mounted and nothing
-    is written."""
+    installed and what is missing.  No partition is mounted and nothing is
+    written.  It is meant to be published, so it carries no checksum of a file
+    that is this tablet's alone."""
     state = current_state()
     lines = ['EL721 provisioning status']
     lines.append('  device node: %s' % ('present' if DEVICE_NODE.exists() else 'absent'))
@@ -717,15 +785,11 @@ def check():
     lines.append('  legacy runtime (%s): %s' % (LEGACY_RUNTIME, 'present' if LEGACY_RUNTIME.is_dir() else 'absent'))
     for path in NVM_DIRS:
         lines.append('  NVM directory %s: %s' % (path, 'present' if path.is_dir() else 'absent'))
-    packaged = PACKAGED_FIRMWARE / 'calib.dat'
-    local = FIRMWARE / 'calib.dat'
-    if packaged.is_file():
-        lines.append('  packaged calib.dat: %s (another unit\'s calibration unless it matches below)' % short(sha256(packaged)))
-    if local.is_file():
-        lines.append('  this unit\'s calib.dat: %s' % short(sha256(local)))
-        if packaged.is_file():
-            lines.append('  packaged and local calibration %s'
-                         % ('MATCH (this is the development unit)' if sha256(packaged) == sha256(local) else 'differ'))
+    lines.append("  this tablet's calibration: %s" % ('yes' if (FIRMWARE / 'calib.dat').is_file() else 'no'))
+    published = all((KERNEL_FIRMWARE / name).exists() for name in
+                    (check_spss(FIRMWARE) if state['spss'] else (SPSS_FIRMWARE,)))
+    lines.append('  secure processor firmware: %s%s' % ('yes' if state['spss'] else 'no',
+                 '' if published or not state['spss'] else ' (not where the kernel looks)'))
     provenance = state['provenance'] or {}
     if provenance:
         lines.append('  provisioned on %s from %s' % (provenance.get('time'), provenance.get('android_build', 'unknown build')))

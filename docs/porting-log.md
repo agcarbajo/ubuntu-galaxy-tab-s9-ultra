@@ -9261,3 +9261,42 @@ release's packages installed over it, as for every interim build since.
 What has been exercised on hardware is the update from Galaxy Companion, on
 one tablet. A clean installation of this ZIP from TWRP has not been tried.
 Nothing is published: no tag, no release, no reply on any issue.
+
+## 2026-12-23: the reader on a tablet that is not the development one
+
+**Root cause.** Two gaps in the first boot, each enough by itself. Nothing in
+the packages installs the secure processor's firmware that `qcom_spss.c` asks
+for (`spss1p.mdt`), and `spdaemon-cwd` was only made if `spss_utils` could be
+read, a module that the supervisor loads later. On a made-up fresh tablet the
+unchanged helper ends with `complete=False` and without that directory, and
+starting the daemon there raises `FileNotFoundError`.
+
+**Changes.** `ubuntu-gts9u-fingerprint-provision` takes `spss1p` from
+`apnhlos`, checked segment by segment, and links it from
+`/usr/lib/firmware/updates`; writes the firmware's name for `spdaemon`; joins a
+logical partition that is in several pieces with device-mapper; no longer
+collects the optical blob; and `--check` prints no checksums. The supervisor's
+preflight names either gap instead of waiting 45 seconds. The driver has no
+second firmware directory, and starts the optical blob empty with operation 81
+instead of sending a file with 82, which the TA does not read.
+`gts9u-fingerprint-check` has a stage for the secure processor. An installed
+tablet provisions again at its next boot, because what it has lacks the
+firmware. Device 2.98 (24.04) and 2.100 (26.04), libfprint gts9u56 and gts9u4;
+the device package asks for that libfprint, since the older one needs the blob.
+
+**Tests.** On a PC. The new `test-fingerprint-first-boot.py` runs the real
+helper and the real supervisor on made-up partitions, `vendor` in two pieces,
+until `fprintd` would be let through; removing any of the fixes makes it or a
+focused test fail. `test-fingerprint-provision.py` (21),
+`test-fingerprint-secure-startup.py` (18) and `test-fingerprint-check.sh`
+pass. On the stock images of X910XXS5DZA1 with a made-up calibration the
+helper completes, and Samsung's `spdaemon`, emulated, reports
+`Firmware Name [spss1p.md]` and `firmware_type [p]` as in One UI's log.
+libfprint `1.95.1+tod1-0ubuntu3~gts9u4` and the secure owner build from this
+source. The device package was not built.
+
+**Not tested.** No tablet has run any of this. In particular: the secure
+processor accepting the firmware from there, HwVault's credentials on another
+tablet, a capture without operation 82, and a `super` in several pieces that
+an update really left. A `cell_id` that the panel does not answer still stops
+the driver.
