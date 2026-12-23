@@ -89,9 +89,7 @@
 #define EL721_WINDOW_TYPE_SYSFS "/sys/class/lcd/panel/window_type"
 #define CONTROL_BOOTSTRAP 76U
 #define CONTROL_BOOTSTRAP_RESPONSE 1024U
-#define CONTROL_RESET_BDS 81U
-#define CONTROL_LOAD_BDS 82U
-#define EL721_BDS_MAX_CHUNK 3U
+#define CONTROL_LOAD_BDS 81U
 #define CONTROL_CPU_IDLE 83U
 /* Operation 88 looks the running board up in the TA's model table and builds
  * the matcher configuration.  Operation 90 only stores the table index, so
@@ -99,8 +97,6 @@
 #define CONTROL_SELECT_MODEL 88U
 #define EL721_MODEL "X916"
 #define EL721_MODEL_FIELD 10U
-#define EL721_BDS_MAX (4U * 1024U * 1024U)
-#define EL721_BDS_CHUNK 0x3000U
 #define ENROLL_INIT_SIZE 0x178U
 #define ENROLL_INIT_OUT_SIZE 0xcU
 #define ENROLL_DO_OUT_SIZE EL721_ENROLL_OUTPUT_SIZE
@@ -206,7 +202,7 @@ el721_qtee_error_quark (void)
 }
 
 static guint32 el721_probe_u32 (const gchar *name, guint32 fallback);
-static gboolean el721_qtee_load_bds (El721Qtee *session, GError **error);
+static gboolean el721_qtee_start_bds (El721Qtee *session, GError **error);
 static gboolean el721_qtee_restore_hwvault (El721Qtee *session, GError **error);
 
 static void
@@ -620,30 +616,22 @@ load_ta (El721Qtee *session, const gchar *directory, const gchar *basename,
 }
 
 /* ubuntu-gts9u-fingerprint-provision fills this directory from the tablet's
- * own apnhlos (signed TAs) and EFS (this unit's calibration).  The packaged
- * directory is the development unit's set and only a fallback. */
+ * own apnhlos (signed TAs) and EFS (this reader's calibration).  There is no
+ * other one: a reader with a calibration that is not its own enrols and never
+ * recognises a finger. */
 #define EL721_PROVISIONED_FIRMWARE "/var/lib/ubuntu-gts9u/fingerprint/firmware"
-#define EL721_PACKAGED_FIRMWARE "/usr/lib/firmware/gts9u/fingerprint"
 
 const gchar *
 el721_qtee_firmware_directory (void)
 {
-  /* Probe the calibration, not a TA.  The TAs are the same on every SM-X910,
-   * so dualfp.b00 told us nothing about whether this tablet had been read:
-   * a unit whose provisioning failed got the packaged directory, which is the
-   * development unit's calibration, and nothing anywhere said so -- the
-   * reader then enrols and never recognises a finger. */
   g_autofree gchar *probe = g_build_filename (EL721_PROVISIONED_FIRMWARE,
                                               "calib.dat", NULL);
 
-  if (g_file_test (probe, G_FILE_TEST_IS_REGULAR))
-    return EL721_PROVISIONED_FIRMWARE;
-
-  g_warning ("el721: this tablet has no provisioned calibration, so %s is in "
-             "use -- that is the development unit's calibration and it will "
-             "not recognise fingerprints here. Run `sudo gts9u-fingerprint-check` "
-             "to see which stage failed.", EL721_PACKAGED_FIRMWARE);
-  return EL721_PACKAGED_FIRMWARE;
+  if (!g_file_test (probe, G_FILE_TEST_IS_REGULAR))
+    g_warning ("el721: this tablet's own calibration is not in %s, so the "
+               "reader cannot start. Run `sudo gts9u-fingerprint-check` to see "
+               "which stage failed.", EL721_PROVISIONED_FIRMWARE);
+  return EL721_PROVISIONED_FIRMWARE;
 }
 
 El721Qtee *
@@ -2424,46 +2412,17 @@ el721_qtee_set_active_group (El721Qtee *session,
                                   NULL, 0, NULL, TRUE, error);
 }
 
+/* The TA keeps what it learns about the display's background in one blob.
+ * Operation 81 loads a saved one, and without data starts an empty one.
+ * Operation 82 is the way out: One UI saves what it returns under /data and
+ * loads it the next time.  This driver used to send a file with 82, which
+ * does not read its input, so every session has begun with an empty blob.
+ * It still does, now without asking for a file that nothing used. */
 static gboolean
-el721_qtee_load_bds (El721Qtee *session, GError **error)
+el721_qtee_start_bds (El721Qtee *session, GError **error)
 {
-  g_autofree gchar *bds = NULL;
-  gsize bds_size = 0;
-  gsize offset = 0;
-  guint32 chunk_index = 0;
-
-  if (!load_runtime_file (session, "egoptbds.dat", EL721_BDS_MAX,
-                          &bds, &bds_size, error))
-    return FALSE;
-
-  /* The TA keeps one optical blob and splits the upload in two operations:
-   * CONTROL_RESET_BDS frees whatever it holds, and CONTROL_LOAD_BDS appends,
-   * with the chunk index in the scalar field and CONTROL_DATA_MAX bytes per
-   * chunk.  The first chunk also declares the total size, so index and size
-   * have to agree; the TA answers 51 to an index above three. */
-  if (!el721_qtee_control (session, CONTROL_RESET_BDS, 0, NULL, 0, TRUE,
-                           error))
-    return FALSE;
-  while (offset < bds_size)
-    {
-      gsize chunk_size = MIN ((gsize) CONTROL_DATA_MAX, bds_size - offset);
-
-      if (chunk_index > EL721_BDS_MAX_CHUNK)
-        {
-          g_set_error_literal (error, EL721_ERROR, 1,
-                               "the optical blob needs more chunks than the "
-                               "TA accepts");
-          return FALSE;
-        }
-      if (!el721_qtee_control (session, CONTROL_LOAD_BDS, chunk_index,
-                               (const guint8 *) bds + offset, chunk_size,
-                               TRUE, error))
-        return FALSE;
-      offset += chunk_size;
-      chunk_index++;
-    }
-
-  return TRUE;
+  return el721_qtee_control (session, CONTROL_LOAD_BDS, 0, NULL, 0, TRUE,
+                             error);
 }
 
 gboolean
@@ -2485,7 +2444,7 @@ el721_qtee_prepare (El721Qtee *session, GError **error)
 
   /* Probe: One UI's common_prepare() loads the optical blob around the
    * Prepare command; try the other order too. */
-  if (g_getenv ("EL721_BDS_FIRST") && !el721_qtee_load_bds (session, error))
+  if (g_getenv ("EL721_BDS_FIRST") && !el721_qtee_start_bds (session, error))
     return FALSE;
   memset (body, 0, PREPARE_SIZE);
   put_u32 (body, 0, CMD_PREPARE);
@@ -2588,8 +2547,8 @@ el721_qtee_prepare (El721Qtee *session, GError **error)
       return FALSE;
   }
 model_done:
-  g_debug ("init: uploading the optical blob");
-  return el721_qtee_load_bds (session, error);
+  g_debug ("init: starting with an empty optical blob");
+  return el721_qtee_start_bds (session, error);
 }
 
 /* The command-specific calls below use a two-pass body helper. */
