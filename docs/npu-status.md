@@ -539,6 +539,11 @@ Reproducible build SHA-256 values:
 e62102b5e98b94d967742e5ef5de1795a4bcd6daaebc15ffe7dd06388fe05fca  system_heap.ko
 ```
 
+The `npu-power-keeper` value above records the tested build. The keeper installed
+on 2026-12-25 was rebuilt from the same source and pinned headers after a
+header-skew incident; its SHA-256 and provenance are in "Keeper header skew and
+the 2026-12-25 rebuild" below.
+
 To use the currently installed experimental session:
 
 ```sh
@@ -917,6 +922,53 @@ it only after resume. Restart is asynchronous and observes the existing
 physical test suspended for 31.2 s with NPU active, recovered the service and
 then passed 100 HTP executions at 5,300 accelerator cycles. Final teardown left
 CDSP offline and shared memory 12 KiB below its pre-stop reading.
+
+## Keeper header skew and the 2026-12-25 rebuild
+
+After a reboot the installed session failed CDSP bootstrap: `npu-power-keeper`
+exited with `No compatible HTP provider` and the service never came up. Kernel,
+CDSP firmware and GLINK were exonerated by direct measurement — CDSP reaches
+`online`, GLINK channels come up, and FastRPC opens without the keeper present.
+The failure was inside the keeper's provider gate.
+
+The gate accepts a provider when its reported core API minor version is at least
+the `QNN_API_VERSION_MINOR` baked in from the headers at compile time. The pinned
+QAIRT 2.45.0 runtime (`libQnnHtp.so`, build v2.45.0.260326154327) reports core
+API (2, 34); this was measured by patching the comparison immediate inside the
+compiled gate and observing the accept boundary. The keeper installed before this
+change had been rebuilt against headers encoding `QNN_API_VERSION_MINOR` 35, so
+its gate demanded minor ≥ 35 and rejected the only provider. The keeper in the
+table above was built from the tested header generation,
+`geniex-qairt-plugin@9b98a3899a59ec39a943b0c122eabdcb5a88d2a6`
+(https://github.com/qualcomm/geniex-qairt-plugin, QNN API 2.27); its gate
+accepts minor ≥ 27 and admits the runtime.
+
+The stopgap was a single-instruction patch to the installed binary: the gate's
+`subs w11, w11, #0x22` (accept ≥ 35) became `subs w11, w11, #0x21` (accept
+≥ 34). `cmp -l` recorded the one-byte change at decimal offset 4094. The safe
+validator passed: 3 cycles, 300 executions, 0 kernel alerts, maximum CDSP
+temperature 38.8 °C, 7 s.
+
+The durable fix was a full rebuild on a separate build host from pinned inputs:
+`scripts/npu-power-keeper.c` unchanged, headers from `geniex-qairt-plugin@9b98a38`
+(API 2.27), NDK r26d clang 17.0.2, and the exact flags of
+`scripts/build-npu-session.sh`. The rebuilt gate compares against 26
+(`cmp #0x1a`), the tested semantics. An offline smoke test passed the provider
+gate against the real runtime (`Initializing HtpProvider`,
+`BACKEND=HTP build=v2.45.0.260326154327`); the subsequent unsigned-PD creation
+failure is expected with the CDSP offline. Its SHA-256 is
+`4a1b1cbaaf7ab8d36c34a0af237c24f944c0130d14e75e9bdad5efc9bd69384d`. That differs
+from the table's keeper value because the build host's fingerprint differs; the
+provenance is the pinned source, headers and toolchain, not a hash match. The
+validator then passed with the rebuilt keeper installed: 3 cycles, 300
+executions, 0 kernel alerts, maximum CDSP temperature 42.8 °C, 8 s, and the
+installed hash matched the rebuild exactly.
+
+`scripts/build-npu-session.sh` now reads `QnnCommon.h` before compiling and
+rejects header API major ≠ 2 or minor > 34 — anything above the pinned runtime's
+reported minor would recreate this failure at build time — and warns when minor
+differs from the tested 27. `probe-npu-htp` still builds against the older 2.27
+headers; its gate admits the runtime, so its self-tests remain valid.
 
 ## Sources
 
