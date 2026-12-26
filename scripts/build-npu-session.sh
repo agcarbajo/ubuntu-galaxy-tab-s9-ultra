@@ -10,6 +10,31 @@ out=${NPU_SESSION_OUT:-$base/out/npu-session}
 if [ -z "${NPU_POWER_KEEPER:-}" ]; then
     : "${ANDROID_NDK:?Set ANDROID_NDK to the unpacked r26d directory}"
     : "${QNN_HEADERS:?Set QNN_HEADERS to the compatible QAIRT 2.45 API headers}"
+    # The pinned QAIRT 2.45.0 runtime reports coreApiVersion (2, 34).  A keeper
+    # compiled against headers with a higher QNN_API_VERSION_MINOR bakes in a
+    # gate that rejects that one provider at startup ("No compatible HTP
+    # provider" -> CDSP power bootstrap failure; 2026-12-25 incident, see
+    # docs/npu-status.md "Keeper header skew").  The tested build used
+    # geniex-qairt-plugin@9b98a38 headers (QNN API 2.27).
+    hdr_common=$QNN_HEADERS/QnnCommon.h
+    test -f "$hdr_common" || {
+        echo "QNN_HEADERS does not contain QnnCommon.h" >&2
+        exit 1
+    }
+    hdr_major=$(sed -n 's/^#define QNN_API_VERSION_MAJOR \([0-9][0-9]*\).*/\1/p' "$hdr_common")
+    hdr_minor=$(sed -n 's/^#define QNN_API_VERSION_MINOR \([0-9][0-9]*\).*/\1/p' "$hdr_common")
+    { test -n "$hdr_major" && test -n "$hdr_minor"; } || {
+        echo "cannot read QNN_API_VERSION_MAJOR/MINOR from $hdr_common" >&2
+        exit 1
+    }
+    echo "QNN headers: API $hdr_major.$hdr_minor"
+    if [ "$hdr_major" != "2" ] || [ "$hdr_minor" -gt 34 ]; then
+        echo "Header API $hdr_major.$hdr_minor is incompatible with the pinned 2.45.0 runtime (reports 2.34); the keeper gate would reject the only HTP provider. Use MINOR <= 34; the tested generation is 2.27 (geniex-qairt-plugin@9b98a38)." >&2
+        exit 1
+    fi
+    if [ "$hdr_minor" != "27" ]; then
+        echo "Warning: header MINOR $hdr_minor differs from the tested 27; re-validate before installing." >&2
+    fi
 fi
 mkdir -p "$module_dir" "$out/bin" "$out/modules" "$module_dir/uapi/misc"
 test -f "$kernel_tree/drivers/misc/fastrpc.c" || {
